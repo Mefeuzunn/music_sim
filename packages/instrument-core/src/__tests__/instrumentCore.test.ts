@@ -7,6 +7,7 @@ import {
   midiToFrequency,
   midiToNoteInfo,
   parseMidiMessage,
+  resolveWoodwindEntry,
   resolveWoodwindFingering,
 } from '../index';
 
@@ -31,23 +32,32 @@ describe('instrument-core', () => {
     expect(c4.isSharp).toBe(false);
   });
 
-  it('resolves clarinet register key jump (twelfth = +19 semitones)', () => {
+  it('resolves authentic Bb clarinet Chalumeau + Clarion twelfth (+19 semitones) jump', () => {
     const { THUMB, L1, L2, L3, R1, R2, R3, OCTAVE } = FINGER_BIT;
     const lowMask = THUMB | L1 | L2 | L3 | R1 | R2 | R3;
     const highMask = OCTAVE | lowMask;
-    const lowMidi = resolveWoodwindFingering('clarinet', lowMask);
-    const highMidi = resolveWoodwindFingering('clarinet', highMask);
-    expect(lowMidi).toBe(58);
-    expect(highMidi).toBe(77);
-    expect((highMidi ?? 0) - (lowMidi ?? 0)).toBe(19);
+    const lowEntry = resolveWoodwindEntry('clarinet', lowMask);
+    const highEntry = resolveWoodwindEntry('clarinet', highMask);
+    expect(lowEntry?.concertMidi).toBe(53); // Concert F3 (Written G3)
+    expect(lowEntry?.writtenMidi).toBe(55);
+    expect(highEntry?.concertMidi).toBe(72); // Concert C5 (Written D5)
+    expect((highEntry?.concertMidi ?? 0) - (lowEntry?.concertMidi ?? 0)).toBe(19);
   });
 
-  it('resolves flute, recorder, and saxophone fingering masks', () => {
-    const { THUMB, L1, L2, L3, OCTAVE } = FINGER_BIT;
+  it('resolves authentic Baroque recorder, Boehm flute, and Eb alto saxophone fingerings', () => {
+    const { THUMB, L1, L2, L3, R1, R2, R3, OCTAVE } = FINGER_BIT;
+    // Recorder all 6 + thumb = C5 (72)
+    expect(resolveWoodwindFingering('recorder', THUMB | L1 | L2 | L3 | R1 | R2 | R3)).toBe(72);
     expect(resolveWoodwindFingering('recorder', THUMB | L1 | L2 | L3)).toBe(79); // G5
-    expect(resolveWoodwindFingering('flute', THUMB | L1 | L2 | L3)).toBe(67); // G4
-    expect(resolveWoodwindFingering('saxophone', L1 | L2 | L3)).toBe(58); // Bb3
-    expect(resolveWoodwindFingering('saxophone', OCTAVE | L1 | L2 | L3)).toBe(70); // Bb4
+    // Flute top 3 + thumb = G4 (67)
+    expect(resolveWoodwindFingering('flute', THUMB | L1 | L2 | L3)).toBe(67);
+    // Alto Saxophone top 3 = Written G4 (67), Concert Bb3 (58)
+    const saxG = resolveWoodwindEntry('saxophone', L1 | L2 | L3);
+    expect(saxG?.concertMidi).toBe(58);
+    expect(saxG?.writtenMidi).toBe(67);
+    expect(resolveWoodwindFingering('saxophone', OCTAVE | L1 | L2 | L3)).toBe(70); // Concert Bb4
+    // Idle mask 0 must never produce a ghost note
+    expect(resolveWoodwindFingering('clarinet', 0)).toBeNull();
   });
 
   it('debounces rapid finger mask transitions cleanly', () => {

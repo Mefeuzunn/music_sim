@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/components/cameraoverlaycanvas.tsx","./src/components/studiodeck.tsx","./src/components/studiotoolsdrawer.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/cameraoverlaycanvas.tsx","./src/components/studiodeck.tsx","./src/components/studiotoolsdrawer.tsx","./src/components/ui/primitives.tsx"],"version":"5.9.3"}

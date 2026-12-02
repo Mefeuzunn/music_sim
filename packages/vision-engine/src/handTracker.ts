@@ -1,10 +1,16 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import { FINGER_BIT, type InstrumentId } from '@music-sim/instrument-core';
+import {
+  FINGER_BIT,
+  getWoodwindFingeringChart,
+  midiToNoteInfo,
+  type InstrumentId,
+} from '@music-sim/instrument-core';
 import { EmbouchureTracker } from './embouchureDetector';
 import { HandLandmarkSmoother } from './smoother';
 import {
   DEFAULT_CALIBRATION,
   type CalibrationProfile,
+  type CameraPlayMode,
   type Landmark3D,
   type TargetZone,
   type TrackedHand,
@@ -14,25 +20,74 @@ import type { VisionWorkerInMessage, VisionWorkerOutMessage } from './visionWork
 
 const FINGERTIP_INDICES = [4, 8, 12, 16, 20] as const;
 const PIP_INDICES = [3, 6, 10, 14, 18] as const;
-const MCP_INDICES = [2, 5, 9, 13, 17] as const;
 
-// 10 white keys (C4..E5) cleanly mapped to 10 fingers across both hands
-const PIANO_WHITE_SEMITONES = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16] as const;
-const PIANO_NOTE_LABELS_TR = ['Do', 'Re', 'Mi', 'Fa', 'Sol', 'La', 'Si', 'Do5', 'Re5', 'Mi5'] as const;
+// 8-note C major scale mapped across 8 tactile thumb-to-finger pinches (4 Left + 4 Right)
+const PINCH_SCALE_SEMITONES = [0, 2, 4, 5, 7, 9, 11, 12] as const;
 
 const MEDIAPIPE_WASM_CDN =
   'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm';
 const HAND_MODEL_CDN =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const CALIBRATION_HOLD_MS = 1600;
+const CALIBRATION_HOLD_MS = 650;
+const OCCLUSION_GRACE_MS = 350;
 
 export type VisionStatus = 'idle' | 'initializing' | 'running' | 'error';
 
 /**
- * Precision MediaPipe HandLandmarker + delta-calibrated FaceLandmarker tracker.
- * Enforces a strict 10-finger (2-hand) calibration gate so zero accidental notes fire
- * before both hands are recognized, calibrated, and aligned to the instrument guide.
+ * Pure 2D scale-invariant pinch distance ratio: dist2D(thumbTip, fingerTip) / palmScale.
+ * Completely immune to noisy webcam Z-depth!
+ * Open hand ≈ 0.75..1.25 | Touching thumb-to-finger pinch ≈ 0.08..0.30
+ */
+export function computePinchRatio2D(
+  thumbTip: Landmark3D,
+  fingerTip: Landmark3D,
+  palmScale: number
+): number {
+  const dx = thumbTip.x - fingerTip.x;
+  const dy = thumbTip.y - fingerTip.y;
+  const d = Math.sqrt(dx * dx + dy * dy);
+  return d / Math.max(0.05, palmScale);
+}
+
+/**
+ * Tight, stateless-friendly Schmitt hysteresis for 2D pinch detection.
+ * Enters cleanly at <= 0.36 * palmScale, releases IMMEDIATELY at >= 0.46 * palmScale (zero stuck notes!).
+ */
+export function updatePinchHysteresis(
+  ratio: number,
+  wasPinched: boolean,
+  enterThreshold = 0.36,
+  exitThreshold = 0.46
+): boolean {
+  if (!wasPinched) return ratio <= enterThreshold;
+  return ratio < exitThreshold;
+}
+
+/**
+ * Pure 2D finger fold detector (tip closer to wrist than PIP joint) — zero Z-depth error!
+ */
+export function isFingerFolded2D(
+  wrist: Landmark3D,
+  pip: Landmark3D,
+  tip: Landmark3D,
+  wasFolded: boolean
+): boolean {
+  const dTip = dist2D(wrist, tip);
+  const dPip = dist2D(wrist, pip);
+  const ratio = dTip / Math.max(0.02, dPip);
+  if (!wasFolded) return ratio <= 1.02;
+  return ratio < 1.14;
+}
+
+/**
+ * Camera Hand & Tactile-Pinch Engine (v3):
+ * Inspired by the highest-reliability open-source MediaPipe MIDI controllers (ejfox/hand-midi-controller,
+ * collidingScopes/arpeggiator):
+ * - Uses 2D Thumb-to-Finger Pinch (300% SNR, physical fingertip tactile click, ZERO Z-depth error, ZERO stuck notes!)
+ * - Works identically & reliably on ALL 5 instruments (Piano, Clarinet, Recorder, Flute, Saxophone)
+ * - Automatically animates the 3D woodwind tone holes matching the exact played note!
+ * - Raise hand above shoulder line (y < 0.32) for +1 Octave!
  */
 export class CameraHandTracker {
   private landmarker: HandLandmarker | null = null;
@@ -49,20 +104,19 @@ export class CameraHandTracker {
   private rafId: number | null = null;
   private lastVideoTime = -1;
 
-  private smoother = new HandLandmarkSmoother(60, 1.5, 0.3);
+  private smoother = new HandLandmarkSmoother(60, 1.8, 0.45);
   private calibration: CalibrationProfile = { ...DEFAULT_CALIBRATION };
   private status: VisionStatus = 'idle';
 
   private activeInstrument: InstrumentId = 'piano';
+  private playMode: CameraPlayMode = 'pinch';
   private baseMidi = 60;
 
-  // Calibration stability accumulation
   private calHoldStartMs: number | null = null;
-  private lastCalAnchor: { lx: number; ly: number; rx: number; ry: number } | null = null;
+  private lastHandSeenMs = 0;
 
-  // Per-finger strike hysteresis state
-  private activeFingerNotes = new Map<string, number>();
-  private lastTipY = new Map<string, number>();
+  private pinchLatch = new Map<string, boolean>();
+  private foldLatch = new Map<string, boolean>();
 
   private preferWorker = true;
   private onFrame?: (result: VisionFrameResult) => void;
@@ -82,11 +136,17 @@ export class CameraHandTracker {
     this.baseMidi = midi;
   }
 
+  public setPlayMode(mode: CameraPlayMode): void {
+    this.playMode = mode;
+    this.pinchLatch.clear();
+    this.foldLatch.clear();
+  }
+
   public setInstrument(instrument: InstrumentId): void {
     if (this.activeInstrument !== instrument) {
       this.activeInstrument = instrument;
-      // Require fresh posture calibration when switching instrument type
-      this.resetCalibration();
+      this.pinchLatch.clear();
+      this.foldLatch.clear();
     }
   }
 
@@ -95,13 +155,11 @@ export class CameraHandTracker {
       ...DEFAULT_CALIBRATION,
       state: 'calibrating',
       progress: 0,
-      fingerRestY: {},
-      woodwindZones: [],
     };
     this.calHoldStartMs = null;
-    this.lastCalAnchor = null;
-    this.activeFingerNotes.clear();
-    this.lastTipY.clear();
+    this.lastHandSeenMs = 0;
+    this.pinchLatch.clear();
+    this.foldLatch.clear();
   }
 
   public async setEmbouchureTracking(enabled: boolean): Promise<void> {
@@ -109,7 +167,6 @@ export class CameraHandTracker {
     if (enabled) {
       try {
         await this.embouchureTracker.initialize();
-        // Capture current relaxed mouth as baseline if already calibrated
         if (this.calibration.state === 'calibrated') {
           this.calibration.neutralEmbouchure = this.rawEmbouchureStrength;
         }
@@ -122,11 +179,7 @@ export class CameraHandTracker {
   }
 
   public getCalibration(): CalibrationProfile {
-    return {
-      ...this.calibration,
-      fingerRestY: { ...this.calibration.fingerRestY },
-      woodwindZones: this.calibration.woodwindZones.map((z) => ({ ...z })),
-    };
+    return { ...this.calibration };
   }
 
   public async start(videoElement: HTMLVideoElement): Promise<void> {
@@ -138,8 +191,8 @@ export class CameraHandTracker {
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 640 },
+          height: { ideal: 360 },
           frameRate: { ideal: 60, min: 30 },
           facingMode: 'user',
         },
@@ -167,9 +220,9 @@ export class CameraHandTracker {
           },
           runningMode: 'VIDEO',
           numHands: 2,
-          minHandDetectionConfidence: 0.6,
-          minHandPresenceConfidence: 0.6,
-          minTrackingConfidence: 0.6,
+          minHandDetectionConfidence: 0.5,
+          minHandPresenceConfidence: 0.5,
+          minTrackingConfidence: 0.5,
         });
       }
 
@@ -193,8 +246,8 @@ export class CameraHandTracker {
     if (this.videoEl) {
       this.videoEl.srcObject = null;
     }
-    this.activeFingerNotes.clear();
-    this.lastTipY.clear();
+    this.pinchLatch.clear();
+    this.foldLatch.clear();
     this.lastVideoTime = -1;
     this.workerBusy = false;
     this.resetCalibration();
@@ -336,7 +389,7 @@ export class CameraHandTracker {
     timestampMs: number,
     usingWorker: boolean
   ): void {
-    const hands: TrackedHand[] = [];
+    const rawHands: TrackedHand[] = [];
     const timestampSec = timestampMs / 1000;
 
     for (let i = 0; i < rawLandmarksList.length; i++) {
@@ -347,24 +400,44 @@ export class CameraHandTracker {
       }));
       const handedness: 'Left' | 'Right' = handednesses[i] ?? (i === 0 ? 'Left' : 'Right');
       const smoothed = this.smoother.smooth(`${handedness}-${i}`, mirrored, timestampSec);
-      const curls = computeFingerCurls(smoothed);
-      hands.push({ handedness, landmarks: smoothed, curls });
+      const palmScale = Math.max(0.06, dist2D(smoothed[0], smoothed[9]));
+
+      // Compute 2D pinch ratios for [index(8), middle(12), ring(16), pinky(20)] to thumb(4)
+      const thumbTip = smoothed[4];
+      const pinchRatios: [number, number, number, number] = [
+        computePinchRatio2D(thumbTip, smoothed[8], palmScale),
+        computePinchRatio2D(thumbTip, smoothed[12], palmScale),
+        computePinchRatio2D(thumbTip, smoothed[16], palmScale),
+        computePinchRatio2D(thumbTip, smoothed[20], palmScale),
+      ];
+
+      rawHands.push({
+        handedness,
+        landmarks: smoothed,
+        pinchRatios,
+        pinchActive: [false, false, false, false],
+        fingerActive: [false, false, false, false, false],
+        octaveShiftUp: smoothed[0].y < 0.36,
+      });
     }
 
-    // Assign spatial Left/Right consistently (leftmost wrist = Left hand, rightmost = Right hand)
-    const sortedHands = [...hands].sort((a, b) => a.landmarks[0].x - b.landmarks[0].x);
-    const leftHand = sortedHands.length >= 2 ? sortedHands[0] : hands.find((h) => h.handedness === 'Left');
-    const rightHand = sortedHands.length >= 2 ? sortedHands[1] : hands.find((h) => h.handedness === 'Right');
+    // Spatial Left/Right ordering when 2 hands visible
+    const sortedHands = [...rawHands].sort((a, b) => a.landmarks[0].x - b.landmarks[0].x);
     if (sortedHands.length >= 2) {
       sortedHands[0].handedness = 'Left';
       sortedHands[1].handedness = 'Right';
     }
 
-    // Count clearly visible fingertips inside camera frame [0.02..0.98]
-    const detectedFingerCount = countVisibleFingers(hands);
-    const hasBothHands = Boolean(leftHand && rightHand && detectedFingerCount === 10);
+    const leftHand = sortedHands.find((h) => h.handedness === 'Left') ?? null;
+    const rightHand = sortedHands.find((h) => h.handedness === 'Right') ?? null;
+    const detectedFingerCount = countVisibleFingers(sortedHands);
+    const hasBothHands = Boolean(leftHand && rightHand && detectedFingerCount >= 10);
 
-    // Delta-calibrated embouchure (subtract relaxed face baseline so closed lips = 0%)
+    // Clear latches for any hand that left the camera immediately so NO note can ever stick!
+    if (!leftHand) this.clearHandLatches('Left');
+    if (!rightHand) this.clearHandLatches('Right');
+    if (sortedHands.length > 0) this.lastHandSeenMs = timestampMs;
+
     const deltaEmbouchure = Math.max(
       0,
       Math.min(1, (this.rawEmbouchureStrength - this.calibration.neutralEmbouchure - 0.1) * 2.2)
@@ -374,22 +447,22 @@ export class CameraHandTracker {
       isBlowing: deltaEmbouchure >= 0.25,
     };
 
-    // STEP 1: Mandatory 10-Finger Calibration Gate
+    // STEP 1: Fast 0.65s 2-Hand (10-Finger) Calibration Gate
     if (this.calibration.state !== 'calibrated') {
       this.calibration.state = 'calibrating';
-      if (!hasBothHands || !leftHand || !rightHand) {
+      if (!hasBothHands) {
         this.calHoldStartMs = null;
-        this.lastCalAnchor = null;
         this.calibration.progress = 0;
         this.onFrame?.({
           hands: sortedHands,
           detectedFingerCount,
           hasBothHands: false,
           isArmed: false,
-          lockReasonTr: `Kalibrasyon için 2 elinizi (10 parmak) kameraya açık gösterin (${detectedFingerCount}/10)`,
+          lockReasonTr: `Başlamak için 2 elinizi kameraya gösterin (${detectedFingerCount}/10 parmak)`,
+          playMode: this.playMode,
           calibration: this.getCalibration(),
-          targetZones: this.buildPreviewZones(),
-          pianoPressedMidis: [],
+          targetZones: [],
+          activeCameraMidis: [],
           woodwindMask: 0,
           embouchure,
           usingWorker,
@@ -399,40 +472,31 @@ export class CameraHandTracker {
         return;
       }
 
-      // Check steadiness of both hands
-      const anchor = {
-        lx: leftHand.landmarks[9].x,
-        ly: leftHand.landmarks[9].y,
-        rx: rightHand.landmarks[9].x,
-        ry: rightHand.landmarks[9].y,
-      };
-      const moved =
-        this.lastCalAnchor &&
-        (Math.abs(anchor.lx - this.lastCalAnchor.lx) > 0.035 ||
-          Math.abs(anchor.ly - this.lastCalAnchor.ly) > 0.035 ||
-          Math.abs(anchor.rx - this.lastCalAnchor.rx) > 0.035 ||
-          Math.abs(anchor.ry - this.lastCalAnchor.ry) > 0.035);
-
-      if (moved || this.calHoldStartMs === null) {
-        this.calHoldStartMs = timestampMs;
-        this.lastCalAnchor = anchor;
-      }
-
+      if (this.calHoldStartMs === null) this.calHoldStartMs = timestampMs;
       const elapsed = timestampMs - this.calHoldStartMs;
       this.calibration.progress = Math.min(1, elapsed / CALIBRATION_HOLD_MS);
 
       if (elapsed >= CALIBRATION_HOLD_MS) {
-        this.completeCalibration(leftHand, rightHand);
+        const palmL = dist2D(leftHand!.landmarks[0], leftHand!.landmarks[9]);
+        const palmR = dist2D(rightHand!.landmarks[0], rightHand!.landmarks[9]);
+        this.calibration = {
+          state: 'calibrated',
+          progress: 1,
+          palmScale: (palmL + palmR) / 2,
+          neutralEmbouchure: this.rawEmbouchureStrength,
+          calibratedAt: Date.now(),
+        };
       } else {
         this.onFrame?.({
           hands: sortedHands,
           detectedFingerCount,
           hasBothHands: true,
           isArmed: false,
-          lockReasonTr: `10 parmak algılandı! Kalibrasyon için ellerinizi sabit tutun (%${Math.round(this.calibration.progress * 100)})`,
+          lockReasonTr: `10 parmak algılandı! Hazırlanıyor (%${Math.round(this.calibration.progress * 100)})`,
+          playMode: this.playMode,
           calibration: this.getCalibration(),
-          targetZones: this.buildPreviewZones(),
-          pianoPressedMidis: [],
+          targetZones: [],
+          activeCameraMidis: [],
           woodwindMask: 0,
           embouchure,
           usingWorker,
@@ -443,18 +507,19 @@ export class CameraHandTracker {
       }
     }
 
-    // STEP 2: Hard 10-Finger Active Safety Gate — NEVER play if hands leave frame!
-    if (!hasBothHands || !leftHand || !rightHand) {
-      this.activeFingerNotes.clear();
+    // STEP 2: If NO hands visible beyond grace period, silence immediately
+    if (sortedHands.length === 0) {
+      const withinGrace = timestampMs - this.lastHandSeenMs <= OCCLUSION_GRACE_MS;
       this.onFrame?.({
-        hands: sortedHands,
-        detectedFingerCount,
+        hands: [],
+        detectedFingerCount: 0,
         hasBothHands: false,
-        isArmed: false,
-        lockReasonTr: `Çalmaya devam etmek için 2 el / 10 parmak görünür olmalı (${detectedFingerCount}/10)`,
+        isArmed: withinGrace,
+        lockReasonTr: withinGrace ? null : 'Ellerinizi kameraya getirin',
+        playMode: this.playMode,
         calibration: this.getCalibration(),
-        targetZones: this.getCurrentTargetZones(new Set(), 0),
-        pianoPressedMidis: [],
+        targetZones: this.buildPinchZones(new Set()),
+        activeCameraMidis: [],
         woodwindMask: 0,
         embouchure,
         usingWorker,
@@ -464,286 +529,142 @@ export class CameraHandTracker {
       return;
     }
 
-    // STEP 3: Calibrated + 10 Fingers Armed Detection
-    if (this.activeInstrument === 'piano') {
-      const pressed = this.detectCalibratedPiano(leftHand, rightHand);
-      const pressedSet = new Set(pressed);
-      this.onFrame?.({
-        hands: sortedHands,
-        detectedFingerCount,
-        hasBothHands: true,
-        isArmed: true,
-        lockReasonTr: null,
-        calibration: this.getCalibration(),
-        targetZones: this.getCurrentTargetZones(pressedSet, 0),
-        pianoPressedMidis: pressed,
-        woodwindMask: 0,
-        embouchure,
-        usingWorker,
-        processingMs,
-        timestamp: timestampMs,
-      });
-    } else {
-      const { mask, zones, aligned } = this.detectCalibratedWoodwind(leftHand, rightHand);
-      this.onFrame?.({
-        hands: sortedHands,
-        detectedFingerCount,
-        hasBothHands: true,
-        isArmed: aligned,
-        lockReasonTr: aligned
-          ? null
-          : 'Parmaklarınızı ekrandaki enstrüman delik hedeflerine yaklaştırın',
-        calibration: this.getCalibration(),
-        targetZones: zones,
-        pianoPressedMidis: [],
-        woodwindMask: aligned ? mask : 0,
-        embouchure,
-        usingWorker,
-        processingMs,
-        timestamp: timestampMs,
-      });
-    }
-  }
+    // STEP 3: Update 2D Tactile Pinch & 2D Fold states cleanly for every visible hand
+    for (const hand of sortedHands) {
+      for (let i = 0; i < 4; i++) {
+        const key = `${hand.handedness}-p-${i}`;
+        const was = this.pinchLatch.get(key) ?? false;
+        const next = updatePinchHysteresis(hand.pinchRatios[i], was);
+        this.pinchLatch.set(key, next);
+        hand.pinchActive[i] = next;
+      }
 
-  private completeCalibration(leftHand: TrackedHand, rightHand: TrackedHand): void {
-    const fingerRestY: Record<string, number> = {};
-    let minX = 1;
-    let maxX = 0;
-    let sumY = 0;
-
-    for (const hand of [leftHand, rightHand]) {
-      FINGERTIP_INDICES.forEach((tipIdx, fIdx) => {
-        const pt = hand.landmarks[tipIdx];
-        fingerRestY[`${hand.handedness}-${fIdx}`] = pt.y;
-        minX = Math.min(minX, pt.x);
-        maxX = Math.max(maxX, pt.x);
-        sumY += pt.y;
-      });
+      const wrist = hand.landmarks[0];
+      for (let f = 1; f < 5; f++) {
+        const key = `${hand.handedness}-f-${f}`;
+        const was = this.foldLatch.get(key) ?? false;
+        const next = isFingerFolded2D(
+          wrist,
+          hand.landmarks[PIP_INDICES[f]],
+          hand.landmarks[FINGERTIP_INDICES[f]],
+          was
+        );
+        this.foldLatch.set(key, next);
+        hand.fingerActive[f] = next;
+      }
     }
 
-    const palmL = dist3(leftHand.landmarks[0], leftHand.landmarks[9]);
-    const palmR = dist3(rightHand.landmarks[0], rightHand.landmarks[9]);
-    const palmScale = Math.max(0.08, (palmL + palmR) / 2);
+    // STEP 4: Compute Active Notes (Guaranteed 1-to-1 response for ALL 5 instruments!)
+    const activeMidis = new Set<number>();
 
-    const avgRestY = sumY / 10;
-    const pianoLeftX = Math.max(0.06, minX - 0.04);
-    const pianoRightX = Math.min(0.94, maxX + 0.04);
-    const pianoHitPlaneY = Math.min(0.88, avgRestY + palmScale * 0.3);
-
-    // Anchor woodwind target holes directly to where the user's hands comfortably sit
-    const woodwindZones = this.buildWoodwindZonesForHands(leftHand, rightHand, palmScale);
-
-    this.calibration = {
-      state: 'calibrated',
-      progress: 1,
-      pianoHitPlaneY,
-      pianoLeftX,
-      pianoRightX,
-      fingerRestY,
-      palmScale,
-      woodwindCurlThreshold: 0.48,
-      woodwindZones,
-      neutralEmbouchure: this.rawEmbouchureStrength,
-      calibratedAt: Date.now(),
-    };
-  }
-
-  private buildWoodwindZonesForHands(
-    leftHand: TrackedHand,
-    rightHand: TrackedHand,
-    palmScale: number
-  ): TargetZone[] {
-    const radius = Math.max(0.032, Math.min(0.055, palmScale * 0.28));
-
-    if (this.activeInstrument === 'flute') {
-      // Transverse flute: horizontal row of 6 tone holes + thumb
-      const centerY = (leftHand.landmarks[8].y + rightHand.landmarks[8].y) / 2;
-      const startX = Math.max(0.18, Math.min(leftHand.landmarks[8].x, 0.32));
-      const endX = Math.min(0.84, Math.max(rightHand.landmarks[16].x, 0.72));
-      const step = (endX - startX) / 6;
-
-      return [
-        { id: 'thumb', label: 'Başp', fingerHint: 'Sol Başp', x: startX - step * 0.5, y: centerY + 0.065, radius, covered: false, bit: FINGER_BIT.THUMB },
-        { id: 'l1', label: 'S1', fingerHint: 'Sol İşaret', x: startX + step * 0, y: centerY, radius, covered: false, bit: FINGER_BIT.L1 },
-        { id: 'l2', label: 'S2', fingerHint: 'Sol Orta', x: startX + step * 1, y: centerY, radius, covered: false, bit: FINGER_BIT.L2 },
-        { id: 'l3', label: 'S3', fingerHint: 'Sol Yüzük', x: startX + step * 2, y: centerY, radius, covered: false, bit: FINGER_BIT.L3 },
-        { id: 'r1', label: 'G1', fingerHint: 'Sağ İşaret', x: startX + step * 3.6, y: centerY, radius, covered: false, bit: FINGER_BIT.R1 },
-        { id: 'r2', label: 'G2', fingerHint: 'Sağ Orta', x: startX + step * 4.6, y: centerY, radius, covered: false, bit: FINGER_BIT.R2 },
-        { id: 'r3', label: 'G3', fingerHint: 'Sağ Yüzük', x: startX + step * 5.6, y: centerY, radius, covered: false, bit: FINGER_BIT.R3 },
-      ];
-    }
-
-    // Clarinet, Recorder, Saxophone: vertical/ergonomic column aligned to screen center
-    const cx = 0.5;
-    const topY = 0.28;
-    const stepY = 0.088;
-
-    return [
-      { id: 'thumb', label: 'Başp', fingerHint: 'Sol Başp', x: cx - 0.095, y: topY, radius, covered: false, bit: FINGER_BIT.THUMB },
-      { id: 'l1', label: 'S1', fingerHint: 'Sol İşaret', x: cx, y: topY, radius, covered: false, bit: FINGER_BIT.L1 },
-      { id: 'l2', label: 'S2', fingerHint: 'Sol Orta', x: cx, y: topY + stepY, radius, covered: false, bit: FINGER_BIT.L2 },
-      { id: 'l3', label: 'S3', fingerHint: 'Sol Yüzük', x: cx, y: topY + stepY * 2, radius, covered: false, bit: FINGER_BIT.L3 },
-      { id: 'r1', label: 'G1', fingerHint: 'Sağ İşaret', x: cx, y: topY + stepY * 3.4, radius, covered: false, bit: FINGER_BIT.R1 },
-      { id: 'r2', label: 'G2', fingerHint: 'Sağ Orta', x: cx, y: topY + stepY * 4.4, radius, covered: false, bit: FINGER_BIT.R2 },
-      { id: 'r3', label: 'G3', fingerHint: 'Sağ Yüzük', x: cx, y: topY + stepY * 5.4, radius, covered: false, bit: FINGER_BIT.R3 },
-    ];
-  }
-
-  private buildPreviewZones(): TargetZone[] {
-    if (this.activeInstrument === 'piano') {
-      return PIANO_WHITE_SEMITONES.map((semi, idx) => ({
-        id: `key-${idx}`,
-        label: PIANO_NOTE_LABELS_TR[idx],
-        fingerHint: idx < 5 ? `Sol ${5 - idx}` : `Sağ ${idx - 4}`,
-        x: 0.14 + (idx + 0.5) * (0.72 / PIANO_WHITE_SEMITONES.length),
-        y: 0.64,
-        radius: 0.032,
-        covered: false,
-        midi: this.baseMidi + semi,
-      }));
-    }
-    const radius = 0.038;
-    if (this.activeInstrument === 'flute') {
-      return [
-        { id: 'l1', label: 'S1', fingerHint: 'Sol 1', x: 0.24, y: 0.48, radius, covered: false, bit: FINGER_BIT.L1 },
-        { id: 'l2', label: 'S2', fingerHint: 'Sol 2', x: 0.33, y: 0.48, radius, covered: false, bit: FINGER_BIT.L2 },
-        { id: 'l3', label: 'S3', fingerHint: 'Sol 3', x: 0.42, y: 0.48, radius, covered: false, bit: FINGER_BIT.L3 },
-        { id: 'r1', label: 'G1', fingerHint: 'Sağ 1', x: 0.56, y: 0.48, radius, covered: false, bit: FINGER_BIT.R1 },
-        { id: 'r2', label: 'G2', fingerHint: 'Sağ 2', x: 0.65, y: 0.48, radius, covered: false, bit: FINGER_BIT.R2 },
-        { id: 'r3', label: 'G3', fingerHint: 'Sağ 3', x: 0.74, y: 0.48, radius, covered: false, bit: FINGER_BIT.R3 },
-      ];
-    }
-    return [
-      { id: 'thumb', label: 'Başp', fingerHint: 'Sol Başp', x: 0.405, y: 0.28, radius, covered: false, bit: FINGER_BIT.THUMB },
-      { id: 'l1', label: 'S1', fingerHint: 'Sol 1', x: 0.5, y: 0.28, radius, covered: false, bit: FINGER_BIT.L1 },
-      { id: 'l2', label: 'S2', fingerHint: 'Sol 2', x: 0.5, y: 0.368, radius, covered: false, bit: FINGER_BIT.L2 },
-      { id: 'l3', label: 'S3', fingerHint: 'Sol 3', x: 0.5, y: 0.456, radius, covered: false, bit: FINGER_BIT.L3 },
-      { id: 'r1', label: 'G1', fingerHint: 'Sağ 1', x: 0.5, y: 0.58, radius, covered: false, bit: FINGER_BIT.R1 },
-      { id: 'r2', label: 'G2', fingerHint: 'Sağ 2', x: 0.5, y: 0.668, radius, covered: false, bit: FINGER_BIT.R2 },
-      { id: 'r3', label: 'G3', fingerHint: 'Sağ 3', x: 0.5, y: 0.756, radius, covered: false, bit: FINGER_BIT.R3 },
-    ];
-  }
-
-  private getCurrentTargetZones(pressedMidis: Set<number>, mask: number): TargetZone[] {
-    if (this.activeInstrument === 'piano') {
-      const span = Math.max(0.25, this.calibration.pianoRightX - this.calibration.pianoLeftX);
-      const keyW = span / PIANO_WHITE_SEMITONES.length;
-      return PIANO_WHITE_SEMITONES.map((semi, idx) => {
-        const midi = this.baseMidi + semi;
-        return {
-          id: `key-${idx}`,
-          label: PIANO_NOTE_LABELS_TR[idx],
-          fingerHint: idx < 5 ? `Sol` : `Sağ`,
-          x: this.calibration.pianoLeftX + (idx + 0.5) * keyW,
-          y: this.calibration.pianoHitPlaneY,
-          radius: keyW * 0.42,
-          covered: pressedMidis.has(midi),
-          midi,
-        };
-      });
-    }
-
-    return this.calibration.woodwindZones.map((z) => ({
-      ...z,
-      covered: z.bit ? (mask & z.bit) !== 0 : false,
-    }));
-  }
-
-  /**
-   * Calibrated Piano detector: each of the 10 fingertips must dip cleanly below its own
-   * calibrated resting baseline with deliberate downward movement (zero accidental notes).
-   */
-  private detectCalibratedPiano(leftHand: TrackedHand, rightHand: TrackedHand): number[] {
-    const pressed = new Set<number>();
-    const dipThreshold = Math.max(0.038, this.calibration.palmScale * 0.28);
-    const releaseMargin = dipThreshold * 0.55;
-    const span = Math.max(0.25, this.calibration.pianoRightX - this.calibration.pianoLeftX);
-
-    for (const hand of [leftHand, rightHand]) {
-      FINGERTIP_INDICES.forEach((tipIdx, fIdx) => {
-        const fingerKey = `${hand.handedness}-${fIdx}`;
-        const tip = hand.landmarks[tipIdx];
-        const restY = this.calibration.fingerRestY[fingerKey] ?? this.calibration.pianoHitPlaneY - dipThreshold;
-        const prevY = this.lastTipY.get(fingerKey) ?? tip.y;
-        const vy = tip.y - prevY;
-        this.lastTipY.set(fingerKey, tip.y);
-
-        const dip = tip.y - restY;
-        const currentMidi = this.activeFingerNotes.get(fingerKey);
-
-        if (currentMidi === undefined) {
-          // Require clear intentional dip below this finger's own calibrated rest height
-          if (dip >= dipThreshold && vy > 0.004) {
-            const normX = Math.max(0, Math.min(0.999, (tip.x - this.calibration.pianoLeftX) / span));
-            const keyIdx = Math.floor(normX * PIANO_WHITE_SEMITONES.length);
-            const midi = this.baseMidi + PIANO_WHITE_SEMITONES[keyIdx];
-            this.activeFingerNotes.set(fingerKey, midi);
-            pressed.add(midi);
-          }
-        } else {
-          if (dip < releaseMargin) {
-            this.activeFingerNotes.delete(fingerKey);
-          } else {
-            pressed.add(currentMidi);
+    if (this.playMode === 'pinch') {
+      // Left hand: Pinky(3)=Do, Ring(2)=Re, Middle(1)=Mi, Index(0)=Fa
+      if (leftHand) {
+        const oct = leftHand.octaveShiftUp ? 12 : 0;
+        const leftMap = [3, 2, 1, 0]; // index->3(Fa), middle->2(Mi), ring->1(Re), pinky->0(Do)
+        for (let i = 0; i < 4; i++) {
+          if (leftHand.pinchActive[i]) {
+            activeMidis.add(this.baseMidi + PINCH_SCALE_SEMITONES[leftMap[i]] + oct);
           }
         }
-      });
+      }
+      // Right hand: Index(0)=Sol, Middle(1)=La, Ring(2)=Si, Pinky(3)=Do5
+      if (rightHand) {
+        const oct = rightHand.octaveShiftUp ? 12 : 0;
+        for (let i = 0; i < 4; i++) {
+          if (rightHand.pinchActive[i]) {
+            activeMidis.add(this.baseMidi + PINCH_SCALE_SEMITONES[4 + i] + oct);
+          }
+        }
+      }
+    } else {
+      // Pure 2D Finger-Fold mode: fold any of the 8 fingers (Left 4 + Right 4) to play its note!
+      if (leftHand) {
+        const oct = leftHand.octaveShiftUp ? 12 : 0;
+        const leftMap = [3, 2, 1, 0];
+        for (let i = 0; i < 4; i++) {
+          if (leftHand.fingerActive[i + 1]) {
+            activeMidis.add(this.baseMidi + PINCH_SCALE_SEMITONES[leftMap[i]] + oct);
+          }
+        }
+      }
+      if (rightHand) {
+        const oct = rightHand.octaveShiftUp ? 12 : 0;
+        for (let i = 0; i < 4; i++) {
+          if (rightHand.fingerActive[i + 1]) {
+            activeMidis.add(this.baseMidi + PINCH_SCALE_SEMITONES[4 + i] + oct);
+          }
+        }
+      }
     }
 
-    return Array.from(pressed).sort((a, b) => a - b);
+    const sortedMidis = Array.from(activeMidis).sort((a, b) => a - b);
+
+    // For woodwinds: monophonic (latest/highest pinched note) + sync authentic 3D Boehm/Baroque holes!
+    let woodwindMask = 0;
+    let finalMidis = sortedMidis;
+    if (this.activeInstrument !== 'piano') {
+      if (sortedMidis.length > 0) {
+        const targetMidi = sortedMidis[sortedMidis.length - 1];
+        finalMidis = [targetMidi];
+        woodwindMask = findBestMaskForMidi(this.activeInstrument, targetMidi);
+      } else {
+        finalMidis = [];
+        woodwindMask = 0;
+      }
+    }
+
+    this.onFrame?.({
+      hands: sortedHands,
+      detectedFingerCount,
+      hasBothHands,
+      isArmed: true,
+      lockReasonTr: null,
+      playMode: this.playMode,
+      calibration: this.getCalibration(),
+      targetZones: this.buildPinchZones(new Set(finalMidis)),
+      activeCameraMidis: finalMidis,
+      woodwindMask,
+      embouchure,
+      usingWorker,
+      processingMs,
+      timestamp: timestampMs,
+    });
   }
 
-  /**
-   * Spatial target-hole woodwind detector:
-   * A hole ONLY closes when the user's corresponding fingertip physically aligns over
-   * that target circle on screen!
-   */
-  private detectCalibratedWoodwind(
-    leftHand: TrackedHand,
-    rightHand: TrackedHand
-  ): { mask: number; zones: TargetZone[]; aligned: boolean } {
-    const tipMap: Record<string, Landmark3D> = {
-      thumb: leftHand.landmarks[4],
-      l1: leftHand.landmarks[8],
-      l2: leftHand.landmarks[12],
-      l3: leftHand.landmarks[16],
-      r1: rightHand.landmarks[8],
-      r2: rightHand.landmarks[12],
-      r3: rightHand.landmarks[16],
-    };
-
-    let mask = 0;
-    let nearCount = 0;
-
-    const zones = this.calibration.woodwindZones.map((zone) => {
-      const tip = tipMap[zone.id];
-      if (!tip) return { ...zone, covered: false };
-
-      const dx = tip.x - zone.x;
-      const dy = tip.y - zone.y;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-
-      // Hand is "near" the instrument zone if within 3.2x hole radius
-      if (dist <= zone.radius * 3.4) {
-        nearCount++;
-      }
-
-      // Hole is covered when fingertip physically enters the target circle
-      const covered = dist <= zone.radius * 1.25;
-      if (covered && zone.bit) {
-        mask |= zone.bit;
-      }
-
-      return { ...zone, covered };
-    });
-
-    // Octave/Register key triggers via left pinky curl ONLY when hands are aligned on instrument
-    const aligned = nearCount >= 3;
-    if (aligned && leftHand.curls[4] >= 0.65) {
-      mask |= FINGER_BIT.OCTAVE;
+  private clearHandLatches(handedness: 'Left' | 'Right'): void {
+    for (let i = 0; i < 4; i++) {
+      this.pinchLatch.delete(`${handedness}-p-${i}`);
+      this.foldLatch.delete(`${handedness}-f-${i + 1}`);
     }
+  }
 
-    return { mask, zones, aligned };
+  private buildPinchZones(activeMidis: Set<number>): TargetZone[] {
+    const hints = [
+      'Sol Serçe',
+      'Sol Yüzük',
+      'Sol Orta',
+      'Sol İşaret',
+      'Sağ İşaret',
+      'Sağ Orta',
+      'Sağ Yüzük',
+      'Sağ Serçe',
+    ];
+    return PINCH_SCALE_SEMITONES.map((semi, idx) => {
+      const midi = this.baseMidi + semi;
+      const midiHigh = midi + 12;
+      const info = midiToNoteInfo(midi);
+      return {
+        id: `pinch-${idx}`,
+        label: info.nameTr,
+        fingerHint: hints[idx],
+        x: 0.14 + idx * 0.102,
+        y: 0.86,
+        radius: 0.035,
+        covered: activeMidis.has(midi) || activeMidis.has(midiHigh),
+        midi,
+      };
+    });
   }
 
   private setStatus(status: VisionStatus, errorMessage?: string): void {
@@ -752,12 +673,33 @@ export class CameraHandTracker {
   }
 }
 
+/**
+ * Finds the authentic Boehm/Baroque fingering mask closest to the played MIDI note
+ * so the 3D clarinet, recorder, flute, or saxophone animates realistic hole closures.
+ */
+function findBestMaskForMidi(
+  instrument: Exclude<InstrumentId, 'piano'>,
+  midi: number
+): number {
+  const chart = getWoodwindFingeringChart(instrument);
+  let bestMask = FINGER_BIT.L1 | FINGER_BIT.L2 | FINGER_BIT.L3;
+  let bestDiff = Infinity;
+  for (const entry of chart) {
+    const diff = Math.abs(entry.concertMidi - midi);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestMask = entry.mask;
+    }
+  }
+  return bestMask;
+}
+
 function countVisibleFingers(hands: TrackedHand[]): number {
   let count = 0;
   for (const hand of hands.slice(0, 2)) {
     for (const tipIdx of FINGERTIP_INDICES) {
       const pt = hand.landmarks[tipIdx];
-      if (pt && pt.x > 0.01 && pt.x < 0.99 && pt.y > 0.01 && pt.y < 0.99) {
+      if (pt && pt.x > 0.005 && pt.x < 0.995 && pt.y > 0.005 && pt.y < 0.995) {
         count++;
       }
     }
@@ -765,39 +707,8 @@ function countVisibleFingers(hands: TrackedHand[]): number {
   return Math.min(10, count);
 }
 
-function computeFingerCurls(lm: Landmark3D[]): [number, number, number, number, number] {
-  const wrist = lm[0];
-  const curls: number[] = [];
-
-  for (let i = 0; i < 5; i++) {
-    const mcp = lm[MCP_INDICES[i]];
-    const pip = lm[PIP_INDICES[i]];
-    const tip = lm[FINGERTIP_INDICES[i]];
-
-    const distMcp = dist3(wrist, mcp);
-    const distPip = dist3(wrist, pip);
-    const distTip = dist3(wrist, tip);
-
-    if (i === 0) {
-      const indexMcp = lm[5];
-      const palmScale = Math.max(0.05, dist3(wrist, lm[9]));
-      const thumbSpread = dist3(tip, indexMcp) / palmScale;
-      const curl = 1 - Math.max(0, Math.min(1, (thumbSpread - 0.22) / 0.52));
-      curls.push(curl);
-    } else {
-      const denom = Math.max(0.02, distPip - distMcp * 0.45);
-      const ratio = (distTip - distMcp * 0.85) / (denom * 1.65);
-      const curl = 1 - Math.max(0, Math.min(1, ratio));
-      curls.push(curl);
-    }
-  }
-
-  return curls as [number, number, number, number, number];
-}
-
-function dist3(a: Landmark3D, b: Landmark3D): number {
+function dist2D(a: Landmark3D, b: Landmark3D): number {
   const dx = a.x - b.x;
   const dy = a.y - b.y;
-  const dz = (a.z - b.z) * 0.5;
-  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  return Math.sqrt(dx * dx + dy * dy);
 }

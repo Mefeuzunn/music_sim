@@ -3,10 +3,10 @@ import {
   Camera,
   CameraOff,
   Crosshair,
+  Hand,
   Lock,
   Mic,
   MicOff,
-  Music2,
   PanelRight,
   ShieldCheck,
   Sliders,
@@ -14,14 +14,13 @@ import {
   Volume2,
 } from 'lucide-react';
 import {
-  FingeringDebouncer,
   INSTRUMENT_LIST,
   INSTRUMENT_PROFILES,
   KEYBOARD_NOTE_OFFSETS,
   WOODWIND_FINGER_KEYS,
   WebMidiController,
   midiToNoteInfo,
-  resolveWoodwindFingering,
+  resolveWoodwindEntry,
   type BreathMode,
   type InstrumentId,
   type MidiDeviceInfo,
@@ -39,6 +38,7 @@ import {
 } from '@music-sim/audio-engine';
 import {
   CameraHandTracker,
+  type CameraPlayMode,
   type VisionStatus,
 } from '@music-sim/vision-engine';
 import { InstrumentScene3D } from '@music-sim/scene-3d';
@@ -48,14 +48,18 @@ import {
 } from './components/CameraOverlayCanvas';
 import { StudioDeck } from './components/StudioDeck';
 import { StudioToolsDrawer } from './components/StudioToolsDrawer';
+import { StatusLed, StudioButton } from './components/ui/primitives';
 
 export function App() {
   const [instrument, setInstrument] = useState<InstrumentId>('piano');
   const [viewMode, setViewMode] = useState<ViewMode>('studio');
+  const [cameraPlayMode, setCameraPlayMode] = useState<CameraPlayMode>('pinch');
   const [breathMode, setBreathMode] = useState<BreathMode>('auto');
   const [woodwindKeyMode, setWoodwindKeyMode] = useState<'easy' | 'realistic'>('easy');
-  const [baseMidi, setBaseMidi] = useState<number>(60);
-  const [toolsOpen, setToolsOpen] = useState<boolean>(true);
+  const [baseMidi, setBaseMidi] = useState<number>(48);
+  const [toolsOpen, setToolsOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
 
   const [audioState, setAudioState] = useState<AudioLoadState>('idle');
   const [visionStatus, setVisionStatus] = useState<VisionStatus>('idle');
@@ -99,10 +103,18 @@ export function App() {
   const midiRef = useRef<WebMidiController | null>(null);
   const sceneRef = useRef<InstrumentScene3D | null>(null);
   const trackerRef = useRef<CameraHandTracker | null>(null);
-  const debouncerRef = useRef(new FingeringDebouncer(20));
+
+  // Throttled HUD sync (~8 Hz) prevents React 60 FPS re-render lag
+  const lastHudSyncRef = useRef(0);
+  const hudCacheRef = useRef({
+    fingers: -1,
+    armed: false,
+    lockReason: null as string | null,
+    worker: false,
+  });
 
   const activeMidisRef = useRef<Set<number>>(new Set());
-  const cameraPianoMidisRef = useRef<Set<number>>(new Set());
+  const cameraActiveMidisRef = useRef<Set<number>>(new Set());
   const woodwindNoteRef = useRef<number | null>(null);
   const spaceHeldRef = useRef(false);
   const micBlowingRef = useRef(false);
@@ -119,6 +131,9 @@ export function App() {
     midiRef.current?.setInstrument(instrument);
     trackerRef.current?.setInstrument(instrument);
   }, [instrument]);
+  useEffect(() => {
+    trackerRef.current?.setPlayMode(cameraPlayMode);
+  }, [cameraPlayMode]);
   useEffect(() => {
     breathModeRef.current = breathMode;
   }, [breathMode]);
@@ -138,7 +153,7 @@ export function App() {
 
   const triggerNoteOn = useCallback(
     (midi: number, velocity = 0.85) => {
-      void audioRef.current?.noteOn(midi, velocity);
+      audioRef.current?.noteOn(midi, velocity);
       recorderRef.current?.recordNoteOn(midi, velocity);
       const next = new Set(activeMidisRef.current);
       if (!INSTRUMENT_PROFILES[instrumentRef.current].polyphonic) {
@@ -162,11 +177,11 @@ export function App() {
   );
 
   const releaseAllCameraNotes = useCallback(() => {
-    if (cameraPianoMidisRef.current.size > 0) {
-      for (const midi of cameraPianoMidisRef.current) {
+    if (cameraActiveMidisRef.current.size > 0) {
+      for (const midi of cameraActiveMidisRef.current) {
         triggerNoteOff(midi);
       }
-      cameraPianoMidisRef.current = new Set();
+      cameraActiveMidisRef.current = new Set();
     }
     if (woodwindNoteRef.current !== null && keyMaskRef.current === 0) {
       triggerNoteOff(woodwindNoteRef.current);
@@ -182,7 +197,8 @@ export function App() {
       const inst = instrumentRef.current;
       if (inst === 'piano') return;
 
-      const resolved = resolveWoodwindFingering(inst, mask);
+      const entry = resolveWoodwindEntry(inst, mask, true);
+      const resolved = entry?.concertMidi ?? null;
       const mode = breathModeRef.current;
       const shouldSound =
         mode === 'auto'
@@ -225,10 +241,28 @@ export function App() {
     });
 
     if (stageRef.current) {
-      sceneRef.current = new InstrumentScene3D(stageRef.current, (currentFps) => setFps(currentFps));
+      sceneRef.current = new InstrumentScene3D(stageRef.current, {
+        onFps: (currentFps) => setFps(currentFps),
+        onKeyPointerDown: (midi) => triggerNoteOn(midi, 0.88),
+        onKeyPointerUp: (midi) => triggerNoteOff(midi),
+        onWoodwindPadClick: (bit) => {
+          keyMaskRef.current ^= bit;
+          applyWoodwindMask(keyMaskRef.current);
+        },
+      });
     }
 
+    // Panic silence on window blur so no note can EVER stick if user switches tabs
+    const onBlur = () => {
+      audio.stopAll();
+      cameraActiveMidisRef.current = new Set();
+      woodwindNoteRef.current = null;
+      syncActiveNotes(new Set());
+    };
+    window.addEventListener('blur', onBlur);
+
     return () => {
+      window.removeEventListener('blur', onBlur);
       metronomeRef.current?.stop();
       tunerRef.current?.stop();
       breathDetectorRef.current?.stop();
@@ -237,15 +271,15 @@ export function App() {
       sceneRef.current?.dispose();
       audio.dispose();
     };
-  }, [triggerNoteOff, triggerNoteOn]);
+  }, [applyWoodwindMask, syncActiveNotes, triggerNoteOff, triggerNoteOn]);
 
   useEffect(() => {
     const profile = INSTRUMENT_PROFILES[instrument];
-    setBaseMidi(profile.defaultBaseMidi);
+    setBaseMidi(instrument === 'piano' ? 48 : profile.defaultBaseMidi);
     setFingeringMask(0);
     keyMaskRef.current = 0;
     woodwindNoteRef.current = null;
-    cameraPianoMidisRef.current = new Set();
+    cameraActiveMidisRef.current = new Set();
     syncActiveNotes(new Set());
     sceneRef.current?.setInstrument(instrument);
     setAudioState(audioRef.current?.getLoadState(instrument) ?? 'idle');
@@ -265,16 +299,18 @@ export function App() {
     metronomeRef.current?.setBpm(bpm);
   }, [bpm]);
 
-  // Computer Keyboard Handler
+  // Full 4-Row Bass-to-Treble Keyboard Handler for ALL 5 Instruments
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
-      if (e.code === 'KeyZ') {
+      if (e.code === 'ArrowLeft') {
+        e.preventDefault();
         setBaseMidi((m) => Math.max(24, m - 12));
         return;
       }
-      if (e.code === 'KeyX') {
-        setBaseMidi((m) => Math.min(84, m + 12));
+      if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        setBaseMidi((m) => Math.min(72, m + 12));
         return;
       }
       if (e.code === 'Space') {
@@ -341,6 +377,7 @@ export function App() {
     if (visionStatus === 'running' || visionStatus === 'initializing') {
       trackerRef.current?.stop();
       releaseAllCameraNotes();
+      audioRef.current?.stopAll();
       sceneRef.current?.updateVirtualHands([]);
       overlayRef.current?.drawFrame(null, instrumentRef.current);
       setIsCameraArmed(false);
@@ -352,6 +389,8 @@ export function App() {
 
     if (!videoRef.current) return;
     setVisionError(null);
+    // Warm up AudioContext synchronously on the user's button click so notes fire with 0 ms async delay!
+    void audioRef.current?.ensureContext();
     setViewMode('camera-ar');
 
     if (!trackerRef.current) {
@@ -362,26 +401,38 @@ export function App() {
           if (err) setVisionError(err);
         },
         onFrame: (frame) => {
-          setVisionLatencyMs(frame.processingMs);
-          setUsingWorker(frame.usingWorker);
-          setDetectedFingers(frame.detectedFingerCount);
-          setIsCameraArmed(frame.isArmed);
-          setCameraLockReason(frame.lockReasonTr);
-
-          // 1. Draw crystal-clear 2D AR calibration & finger target rings 1:1 over video
           overlayRef.current?.drawFrame(frame, instrumentRef.current);
 
-          // 2. Update 3D virtual hands
-          sceneRef.current?.updateVirtualHands(frame.hands.map((h) => h.landmarks));
+          const now = frame.timestamp;
+          if (now - lastHudSyncRef.current >= 125) {
+            lastHudSyncRef.current = now;
+            setVisionLatencyMs(frame.processingMs);
+            if (hudCacheRef.current.worker !== frame.usingWorker) {
+              hudCacheRef.current.worker = frame.usingWorker;
+              setUsingWorker(frame.usingWorker);
+            }
+            if (hudCacheRef.current.fingers !== frame.detectedFingerCount) {
+              hudCacheRef.current.fingers = frame.detectedFingerCount;
+              setDetectedFingers(frame.detectedFingerCount);
+            }
+            if (hudCacheRef.current.armed !== frame.isArmed) {
+              hudCacheRef.current.armed = frame.isArmed;
+              setIsCameraArmed(frame.isArmed);
+            }
+            if (hudCacheRef.current.lockReason !== frame.lockReasonTr) {
+              hudCacheRef.current.lockReason = frame.lockReasonTr;
+              setCameraLockReason(frame.lockReasonTr);
+            }
+            if (embouchureBlowingRef.current !== frame.embouchure.isBlowing) {
+              setEmbouchureStrength(frame.embouchure.strength);
+            }
+          }
 
-          // 3. Delta-calibrated embouchure reading
-          setEmbouchureStrength(frame.embouchure.strength);
           embouchureBlowingRef.current = frame.embouchure.isBlowing;
           if (breathModeRef.current === 'embouchure' && frame.embouchure.isBlowing) {
             audioRef.current?.setBreath(Math.max(0.4, frame.embouchure.strength));
           }
 
-          // 4. HARD SAFETY GATE: NEVER play any camera note unless 10-finger calibrated & aligned!
           if (!frame.isArmed) {
             releaseAllCameraNotes();
             if (instrumentRef.current !== 'piano' && keyMaskRef.current === 0) {
@@ -391,25 +442,33 @@ export function App() {
             return;
           }
 
-          if (instrumentRef.current === 'piano') {
-            const nextSet = new Set(frame.pianoPressedMidis);
-            const prevSet = cameraPianoMidisRef.current;
-            for (const midi of nextSet) {
-              if (!prevSet.has(midi)) triggerNoteOn(midi, 0.85);
-            }
-            for (const midi of prevSet) {
-              if (!nextSet.has(midi)) triggerNoteOff(midi);
-            }
-            cameraPianoMidisRef.current = nextSet;
-          } else {
-            const debounced = debouncerRef.current.update(frame.woodwindMask, frame.timestamp);
-            if (debounced.changed || frame.woodwindMask === 0 || breathModeRef.current === 'embouchure') {
-              applyWoodwindMask(debounced.mask);
-            }
+          // Animate 3D woodwind tone holes cleanly
+          if (instrumentRef.current !== 'piano') {
+            sceneRef.current?.setFingeringMask(frame.woodwindMask);
           }
+
+          // Respect breath gate on woodwinds if user explicitly turned on Microphone or Embouchure mode
+          const breathBlocked =
+            instrumentRef.current !== 'piano' &&
+            ((breathModeRef.current === 'microphone' && !micBlowingRef.current) ||
+              (breathModeRef.current === 'embouchure' && !embouchureBlowingRef.current));
+
+          const nextSet = breathBlocked ? new Set<number>() : new Set(frame.activeCameraMidis);
+          const prevSet = cameraActiveMidisRef.current;
+
+          // Strictly release any note no longer pinched/folded FIRST (zero stuck notes!)
+          for (const midi of prevSet) {
+            if (!nextSet.has(midi)) triggerNoteOff(midi);
+          }
+          // Then start newly pinched/folded notes synchronously
+          for (const midi of nextSet) {
+            if (!prevSet.has(midi)) triggerNoteOn(midi, 0.88);
+          }
+          cameraActiveMidisRef.current = nextSet;
         },
       });
       trackerRef.current.setInstrument(instrumentRef.current);
+      trackerRef.current.setPlayMode(cameraPlayMode);
       trackerRef.current.setBaseMidi(baseMidiRef.current);
     }
 
@@ -505,6 +564,15 @@ export function App() {
     }
   };
 
+  const handlePreviewFingering = (mask: number, concertMidi: number) => {
+    setFingeringMask(mask);
+    sceneRef.current?.setFingeringMask(mask);
+    triggerNoteOn(concertMidi, 0.85);
+    window.setTimeout(() => {
+      triggerNoteOff(concertMidi);
+    }, 650);
+  };
+
   const activeNoteLabels = Array.from(activeMidis)
     .sort((a, b) => a - b)
     .map((m) => midiToNoteInfo(m).nameTr);
@@ -512,29 +580,75 @@ export function App() {
   const profile = INSTRUMENT_PROFILES[instrument];
 
   return (
-    <div className="flex h-full flex-col bg-slate-950 text-slate-100">
-      {/* Top Studio Header */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/90 px-4 py-2.5 backdrop-blur">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/20 text-sky-400">
-            <Music2 className="h-5 w-5" />
+    <div className="flex h-full flex-col bg-[#09090b] text-zinc-100">
+      {/* Responsive Hardware Top Bar */}
+      <header className="flex flex-col gap-2 border-b border-zinc-800/90 bg-[#111113] px-3 py-2 lg:flex-row lg:items-center lg:justify-between lg:px-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 font-mono text-xs font-bold text-[#f97316]">
+              MS
+            </div>
+            <div className="flex items-baseline gap-2">
+              <h1 className="text-sm font-semibold tracking-tight text-zinc-100">MusicSim</h1>
+              <span className="hidden font-mono text-[10px] uppercase tracking-widest text-zinc-500 sm:inline">
+                Studio v0.4
+              </span>
+            </div>
           </div>
-          <div>
-            <h1 className="text-sm font-bold tracking-tight text-white">MusicSim 3D Studio</h1>
-            <p className="text-[11px] text-slate-400">10 Parmak Kalibrasyon · 3D AR · Web MIDI</p>
+
+          {/* Compact Mobile / Tablet Controls */}
+          <div className="flex items-center gap-1.5 lg:hidden">
+            <StudioButton
+              size="xs"
+              variant={visionStatus === 'running' ? 'active' : 'default'}
+              onClick={() => void toggleCamera()}
+            >
+              {visionStatus === 'running' ? <CameraOff className="h-3.5 w-3.5" /> : <Camera className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">{visionStatus === 'running' ? 'Açık' : 'Kamera'}</span>
+            </StudioButton>
+
+            {visionStatus === 'running' && (
+              <StudioButton
+                size="xs"
+                variant={cameraPlayMode === 'pinch' ? 'active' : 'default'}
+                onClick={() => setCameraPlayMode((m) => (m === 'pinch' ? 'fingers' : 'pinch'))}
+              >
+                <Hand className="h-3.5 w-3.5" />
+              </StudioButton>
+            )}
+
+            {instrument !== 'piano' && (
+              <StudioButton
+                size="xs"
+                variant={micActive ? 'active' : 'default'}
+                onClick={() => void toggleMicrophone()}
+              >
+                {micActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+              </StudioButton>
+            )}
+
+            <StudioButton
+              size="xs"
+              variant={toolsOpen ? 'primary' : 'default'}
+              onClick={() => setToolsOpen((v) => !v)}
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Panel</span>
+            </StudioButton>
           </div>
         </div>
 
-        <nav className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1">
+        {/* Scrollable Instrument Bar on Mobile/Tablet */}
+        <nav className="no-scrollbar flex items-center gap-0.5 overflow-x-auto rounded-md border border-zinc-800 bg-[#09090b] p-0.5">
           {INSTRUMENT_LIST.map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setInstrument(item.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              className={`flex-1 shrink-0 whitespace-nowrap rounded px-3 py-1 text-xs font-medium transition lg:flex-none ${
                 instrument === item.id
-                  ? 'bg-sky-500 text-slate-950 shadow'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  ? 'bg-[#fafafa] text-[#09090b]'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100'
               }`}
             >
               {item.nameTr}
@@ -542,94 +656,84 @@ export function App() {
           ))}
         </nav>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
+        {/* Desktop Controls */}
+        <div className="hidden items-center gap-1.5 lg:flex">
+          <StudioButton
+            variant={visionStatus === 'running' ? 'active' : 'default'}
             onClick={() => void toggleCamera()}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-              visionStatus === 'running'
-                ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
-                : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
-            }`}
           >
             {visionStatus === 'running' ? (
               <>
-                <CameraOff className="h-3.5 w-3.5" /> Kamerayı Kapat
+                <CameraOff className="h-3.5 w-3.5" /> Kamera Açık
               </>
             ) : (
               <>
-                <Camera className="h-3.5 w-3.5" /> Kamera El Takibi
+                <Camera className="h-3.5 w-3.5" /> Kamera
               </>
             )}
-          </button>
+          </StudioButton>
 
           {visionStatus === 'running' && (
-            <button
-              type="button"
+            <StudioButton
               onClick={() => {
                 releaseAllCameraNotes();
+                audioRef.current?.stopAll();
                 trackerRef.current?.resetCalibration();
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
             >
-              <Crosshair className="h-3.5 w-3.5" /> Yeniden Kalibre Et
-            </button>
+              <Crosshair className="h-3.5 w-3.5" /> Kalibre
+            </StudioButton>
+          )}
+
+          {visionStatus === 'running' && (
+            <StudioButton
+              variant={cameraPlayMode === 'pinch' ? 'active' : 'default'}
+              onClick={() => setCameraPlayMode((m) => (m === 'pinch' ? 'fingers' : 'pinch'))}
+            >
+              <Hand className="h-3.5 w-3.5" />
+              {cameraPlayMode === 'pinch' ? 'Çimdik (8 Nota)' : 'Parmak Katlama'}
+            </StudioButton>
           )}
 
           {instrument !== 'piano' && visionStatus === 'running' && (
-            <button
-              type="button"
+            <StudioButton
+              variant={embouchureEnabled ? 'active' : 'default'}
               onClick={() => void toggleEmbouchure()}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                embouchureEnabled
-                  ? 'border-violet-500/50 bg-violet-500/20 text-violet-300'
-                  : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
-              }`}
             >
-              <Smile className="h-3.5 w-3.5" /> Dudak Üfleme{' '}
-              {embouchureEnabled ? `(${Math.round(embouchureStrength * 100)}%)` : ''}
-            </button>
+              <Smile className="h-3.5 w-3.5" /> Dudak{' '}
+              {embouchureEnabled ? `${Math.round(embouchureStrength * 100)}%` : ''}
+            </StudioButton>
           )}
 
           {instrument !== 'piano' && (
-            <button
-              type="button"
+            <StudioButton
+              variant={micActive ? 'active' : 'default'}
               onClick={() => void toggleMicrophone()}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                micActive
-                  ? 'border-amber-500/50 bg-amber-500/20 text-amber-300'
-                  : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
-              }`}
             >
               {micActive ? (
                 <>
-                  <MicOff className="h-3.5 w-3.5" /> Nefes ({Math.round(breathPressure * 100)}%)
+                  <MicOff className="h-3.5 w-3.5" /> {Math.round(breathPressure * 100)}%
                 </>
               ) : (
                 <>
-                  <Mic className="h-3.5 w-3.5" /> Mikrofon Nefes
+                  <Mic className="h-3.5 w-3.5" /> Nefes
                 </>
               )}
-            </button>
+            </StudioButton>
           )}
 
-          <button
-            type="button"
+          <StudioButton
+            variant={toolsOpen ? 'primary' : 'default'}
             onClick={() => setToolsOpen((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
-              toolsOpen
-                ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                : 'border-slate-700 bg-slate-800 text-slate-300'
-            }`}
           >
-            <PanelRight className="h-3.5 w-3.5" /> Araçlar
-          </button>
+            <PanelRight className="h-3.5 w-3.5" /> Panel
+          </StudioButton>
         </div>
       </header>
 
-      {/* Main Workspace */}
+      {/* Main Stage + Drawer */}
       <div className="flex flex-1 overflow-hidden">
-        <main className="relative flex-1 overflow-hidden bg-slate-950">
+        <main className="relative flex-1 overflow-hidden bg-[#09090b]">
           <video
             ref={videoRef}
             playsInline
@@ -639,79 +743,81 @@ export function App() {
             }`}
           />
 
-          {/* 3D Instrument Stage */}
-          <div ref={stageRef} className="relative z-10 h-full w-full" />
+          <div ref={stageRef} className="relative z-10 h-full w-full touch-none" />
 
-          {/* 2D AR Calibration & Finger Alignment Guide Overlay */}
           {visionStatus === 'running' && <CameraOverlayCanvas ref={overlayRef} />}
 
-          {/* Top-center Camera Lock / Armed Status Banner */}
+          {/* Top-center Camera Readiness / Lock Pill */}
           {visionStatus === 'running' && (
-            <div className="pointer-events-none absolute left-1/2 top-4 z-30 -translate-x-1/2">
+            <div className="pointer-events-none absolute left-1/2 top-3 z-30 -translate-x-1/2">
               {isCameraArmed ? (
-                <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/50 bg-emerald-950/85 px-4 py-1.5 text-xs font-semibold text-emerald-200 shadow-lg backdrop-blur">
-                  <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                  10/10 Parmak Hazır · Çalmaya Açık
+                <div className="inline-flex items-center gap-2 whitespace-nowrap rounded-md border border-emerald-500/40 bg-[#09090b]/90 px-3 py-1 text-[11px] font-medium text-emerald-300 backdrop-blur-md sm:px-3.5 sm:py-1.5 sm:text-xs">
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  {cameraPlayMode === 'pinch'
+                    ? 'Başparmak + Parmak Dokun = Çal · Bırak = Sus'
+                    : 'Parmak Katla = Çal · Aç = Sus'}
                 </div>
               ) : (
-                <div className="inline-flex items-center gap-2 rounded-full border border-amber-500/50 bg-amber-950/90 px-4 py-1.5 text-xs font-semibold text-amber-200 shadow-lg backdrop-blur">
-                  <Lock className="h-4 w-4 text-amber-400" />
-                  {cameraLockReason ?? `2 El / 10 Parmak Bekleniyor (${detectedFingers}/10)`}
+                <div className="inline-flex items-center gap-2 whitespace-nowrap rounded-md border border-amber-500/40 bg-[#09090b]/90 px-3 py-1 text-[11px] font-medium text-amber-200 backdrop-blur-md sm:px-3.5 sm:py-1.5 sm:text-xs">
+                  <Lock className="h-3.5 w-3.5 text-amber-400" />
+                  {cameraLockReason ?? `2 El Gösterin (${detectedFingers}/10)`}
                 </div>
               )}
             </div>
           )}
 
-          {/* Top-left Instrument & Note HUD */}
-          <div className="pointer-events-none absolute left-4 top-4 z-20 flex flex-col gap-2">
-            <div className="rounded-xl border border-slate-800/80 bg-slate-900/80 px-3.5 py-2.5 backdrop-blur-md">
-              <div className="flex items-center gap-2">
-                <span
-                  className="h-2.5 w-2.5 rounded-full"
-                  style={{ backgroundColor: profile.accentColor }}
-                />
-                <span className="text-sm font-semibold text-white">{profile.nameTr}</span>
-                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                  {audioState === 'ready'
-                    ? 'Gerçek Sample Hazır'
+          {/* Top-left Status Badge */}
+          <div className="pointer-events-none absolute left-2.5 top-2.5 z-20 flex flex-col gap-1.5 sm:left-4 sm:top-3">
+            <div className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-[#111113]/90 px-2.5 py-1 backdrop-blur-md sm:px-3 sm:py-1.5">
+              <StatusLed
+                color={
+                  audioState === 'ready'
+                    ? 'emerald'
                     : audioState === 'loading'
-                      ? 'Ses Yükleniyor...'
-                      : audioState === 'fallback'
-                        ? 'Çevrimdışı Synth'
-                        : 'Hazır'}
-                </span>
-              </div>
-              <p className="mt-1 max-w-xs text-[11px] text-slate-400">{profile.descriptionTr}</p>
+                      ? 'amber'
+                      : 'orange'
+                }
+              />
+              <span className="text-xs font-semibold text-zinc-100">{profile.nameTr}</span>
+              <span className="hidden font-mono text-[10px] text-zinc-500 sm:inline">
+                {audioState === 'ready'
+                  ? 'SAMPLE'
+                  : audioState === 'loading'
+                    ? 'LOADING'
+                    : audioState === 'fallback'
+                      ? 'SYNTH'
+                      : 'READY'}
+              </span>
             </div>
 
             {activeNoteLabels.length > 0 && (
-              <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-950/70 px-3 py-1.5 backdrop-blur">
-                <span className="text-[11px] text-sky-300">Çalınan:</span>
-                <span className="font-mono text-sm font-bold text-white">
+              <div className="inline-flex w-fit items-center gap-2 rounded-md border border-[#f97316]/50 bg-[#09090b]/90 px-2.5 py-1 backdrop-blur-md sm:px-3 sm:py-1.5">
+                <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                  OUT
+                </span>
+                <span className="font-mono text-sm font-bold text-[#fb923c]">
                   {activeNoteLabels.join(' · ')}
                 </span>
               </div>
             )}
 
             {visionError && (
-              <div className="max-w-xs rounded-xl border border-rose-500/40 bg-rose-950/80 px-3 py-2 text-xs text-rose-200">
+              <div className="max-w-xs rounded-md border border-red-500/40 bg-red-950/90 px-3 py-2 text-xs text-red-200">
                 {visionError}
               </div>
             )}
           </div>
 
-          {/* Top-right Audio Mixer & Telemetry HUD */}
-          <div className="absolute right-4 top-4 z-20 flex flex-col gap-2 rounded-xl border border-slate-800/80 bg-slate-900/80 p-3 text-xs backdrop-blur-md">
-            <div className="flex items-center justify-between gap-3 font-mono text-[11px] text-slate-400">
-              <span>{fps} FPS</span>
-              <span>
-                CV: {visionLatencyMs} ms {visionStatus === 'running' ? (usingWorker ? '(Worker)' : '(GPU)') : ''}
+          {/* Bottom-left Compact Telemetry & Mini Mixer */}
+          <div className="absolute bottom-2.5 left-2.5 z-20 flex items-center gap-2.5 rounded-md border border-zinc-800 bg-[#111113]/90 px-2.5 py-1.5 text-[11px] backdrop-blur-md sm:bottom-3 sm:left-4 sm:gap-3 sm:px-3">
+            <span className="font-mono text-zinc-400">{fps} FPS</span>
+            {visionStatus === 'running' && (
+              <span className="hidden font-mono text-zinc-400 sm:inline">
+                CV {visionLatencyMs}ms {usingWorker ? 'WORKER' : 'GPU'}
               </span>
-            </div>
-
-            <label className="flex items-center gap-2 text-slate-300">
-              <Volume2 className="h-3.5 w-3.5 text-sky-400" />
-              <span className="w-12">Ses</span>
+            )}
+            <label className="flex items-center gap-1.5 text-zinc-400">
+              <Volume2 className="h-3.5 w-3.5 text-zinc-300" />
               <input
                 type="range"
                 min={0}
@@ -719,13 +825,11 @@ export function App() {
                 step={0.05}
                 value={volume}
                 onChange={(e) => setVolume(Number(e.target.value))}
-                className="w-24 accent-sky-500"
+                className="w-14 sm:w-16"
               />
             </label>
-
-            <label className="flex items-center gap-2 text-slate-300">
-              <Sliders className="h-3.5 w-3.5 text-sky-400" />
-              <span className="w-12">Reverb</span>
+            <label className="hidden items-center gap-1.5 text-zinc-400 sm:flex">
+              <Sliders className="h-3.5 w-3.5 text-zinc-300" />
               <input
                 type="range"
                 min={0}
@@ -733,7 +837,7 @@ export function App() {
                 step={0.05}
                 value={reverb}
                 onChange={(e) => setReverb(Number(e.target.value))}
-                className="w-24 accent-sky-500"
+                className="w-16"
               />
             </label>
           </div>
@@ -741,6 +845,7 @@ export function App() {
 
         {toolsOpen && (
           <StudioToolsDrawer
+            instrument={instrument}
             midiSupported={WebMidiController.isSupported()}
             midiDevices={midiDevices}
             onConnectMidi={() => void midiRef.current?.connect()}
@@ -761,7 +866,9 @@ export function App() {
                 onNoteOff: (m) => triggerNoteOff(m),
               });
             }}
+            onPreviewFingering={handlePreviewFingering}
             onUploadGlb={(file) => void handleUploadGlb(file)}
+            onClose={() => setToolsOpen(false)}
           />
         )}
       </div>
@@ -773,7 +880,7 @@ export function App() {
         fingeringMask={fingeringMask}
         woodwindKeyMode={woodwindKeyMode}
         onToggleWoodwindKeyMode={setWoodwindKeyMode}
-        onShiftOctave={(delta) => setBaseMidi((m) => Math.max(24, Math.min(84, m + delta)))}
+        onShiftOctave={(delta) => setBaseMidi((m) => Math.max(24, Math.min(72, m + delta)))}
         onPressMidi={(midi) => triggerNoteOn(midi, 0.85)}
         onReleaseMidi={(midi) => triggerNoteOff(midi)}
         onToggleFingerBit={(bit) => {

@@ -15,12 +15,20 @@ export interface HandOverlayPoint {
   z: number;
 }
 
+export interface Scene3DCallbacks {
+  onFps?: (fps: number) => void;
+  onKeyPointerDown?: (midi: number) => void;
+  onKeyPointerUp?: (midi: number) => void;
+  onWoodwindPadClick?: (bit: number) => void;
+}
+
 /**
  * Framework-agnostic Three.js 3D viewport manager.
  * Features:
- * - Studio Mode (lit 3D stage) & Camera AR Mode (transparent overlay over webcam)
+ * - Matte Obsidian Studio Mode & Transparent Camera AR Overlay Mode
+ * - Direct 3D Mouse Clicking & Glissando Dragging on Piano keys + Woodwind tone holes
  * - Full 42-joint articulated 3D virtual hands synced to MediaPipe tracking
- * - Procedural PBR models for all 5 instruments + GLTFLoader/DRACOLoader for custom Blender .glb models
+ * - Procedural PBR models for all 5 instruments + GLTFLoader/DRACOLoader for Blender .glb models
  */
 export class InstrumentScene3D {
   private container: HTMLElement;
@@ -38,15 +46,21 @@ export class InstrumentScene3D {
   private glbLoader = new GlbInstrumentLoader();
   private studioBackdrop: THREE.Mesh;
 
+  private raycaster = new THREE.Raycaster();
+  private pointerNdc = new THREE.Vector2();
+  private isPointerDown = false;
+  private activePointerMidi: number | null = null;
+  private callbacks: Scene3DCallbacks;
+
   private rafId: number | null = null;
   private lastTime = performance.now();
   private fpsFrames = 0;
   private fpsLastReport = performance.now();
-  private onFps?: (fps: number) => void;
 
-  constructor(container: HTMLElement, onFps?: (fps: number) => void) {
+  constructor(container: HTMLElement, callbacks?: Scene3DCallbacks | ((fps: number) => void)) {
     this.container = container;
-    this.onFps = onFps;
+    this.callbacks =
+      typeof callbacks === 'function' ? { onFps: callbacks } : (callbacks ?? {});
 
     this.scene = new THREE.Scene();
     const width = Math.max(1, container.clientWidth);
@@ -66,29 +80,32 @@ export class InstrumentScene3D {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.setClearColor(0x09090b, 1);
+    this.renderer.domElement.style.cursor = 'pointer';
 
     container.appendChild(this.renderer.domElement);
 
-    const ambient = new THREE.AmbientLight(0xdbeafe, 0.85);
+    // Warm neutral studio lighting (no generic cyan/blue AI-slop tint)
+    const ambient = new THREE.AmbientLight(0xfafafa, 0.8);
     this.scene.add(ambient);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.9);
+    const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.9);
     keyLight.position.set(4, 7, 5);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(1024, 1024);
     this.scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.9);
+    const rimLight = new THREE.DirectionalLight(0xf97316, 0.55);
     rimLight.position.set(-5, 3, -4);
     this.scene.add(rimLight);
 
     this.studioBackdrop = new THREE.Mesh(
-      new THREE.CircleGeometry(7, 48),
+      new THREE.CircleGeometry(7.5, 64),
       new THREE.MeshStandardMaterial({
-        color: 0x0f172a,
-        roughness: 0.65,
-        metalness: 0.25,
+        color: 0x111113,
+        roughness: 0.78,
+        metalness: 0.18,
       })
     );
     this.studioBackdrop.rotation.x = -Math.PI / 2;
@@ -102,6 +119,7 @@ export class InstrumentScene3D {
     this.scene.add(this.virtualHands.group);
 
     this.setInstrument('piano');
+    this.bindPointerEvents();
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
@@ -110,6 +128,7 @@ export class InstrumentScene3D {
   }
 
   public setInstrument(instrument: InstrumentId): void {
+    this.releaseActivePointerKey();
     this.activeInstrument = instrument;
     this.clearInstrumentRoot();
     this.pianoHandle = null;
@@ -118,19 +137,31 @@ export class InstrumentScene3D {
     if (instrument === 'piano') {
       this.pianoHandle = buildPiano3D(48, 84);
       this.instrumentRoot.add(this.pianoHandle.group);
-      this.camera.position.set(0, 3.6, 4.6);
-      this.camera.lookAt(0, -0.1, 0);
     } else {
       this.woodwindHandle = buildWoodwind3D(instrument);
       this.instrumentRoot.add(this.woodwindHandle.group);
-      this.camera.position.set(0, 0.35, instrument === 'flute' ? 5.2 : 4.8);
+    }
+    this.updateCameraFraming();
+  }
+
+  private updateCameraFraming(): void {
+    const aspect = this.camera.aspect || 1;
+    // Pull camera smoothly back on portrait phones/tablets so wide instruments never clip
+    const portraitBoost = aspect < 1.05 ? Math.min(2.05, 1.08 / Math.max(0.48, aspect)) : 1;
+
+    if (this.activeInstrument === 'piano') {
+      this.camera.position.set(0, 3.6 * portraitBoost, 4.6 * portraitBoost);
+      this.camera.lookAt(0, -0.1, 0);
+    } else if (this.activeInstrument === 'flute') {
+      this.camera.position.set(0, 0.35, 5.2 * portraitBoost);
+      this.camera.lookAt(0, 0, 0);
+    } else {
+      const mildBoost = aspect < 0.85 ? 1.25 : 1;
+      this.camera.position.set(0, 0.35, 4.8 * mildBoost);
       this.camera.lookAt(0, 0, 0);
     }
   }
 
-  /**
-   * Loads a custom rigged Blender .glb instrument model into the live 3D stage.
-   */
   public async loadCustomGlb(url: string): Promise<number> {
     const loaded = await this.glbLoader.load(url);
     this.clearInstrumentRoot();
@@ -145,7 +176,7 @@ export class InstrumentScene3D {
       this.renderer.setClearColor(0x000000, 0);
       this.studioBackdrop.visible = false;
     } else {
-      this.renderer.setClearColor(0x070b14, 1);
+      this.renderer.setClearColor(0x09090b, 1);
       this.studioBackdrop.visible = true;
     }
   }
@@ -158,15 +189,13 @@ export class InstrumentScene3D {
     this.woodwindHandle?.setFingeringMask(mask);
   }
 
-  /**
-   * Updates the full 21-joint articulated 3D virtual hands from MediaPipe hand landmarks.
-   */
   public updateVirtualHands(hands: VirtualHandLandmark[][]): void {
     const depthZ = this.activeInstrument === 'piano' ? 0.55 : 0.8;
     this.virtualHands.updateHands(hands, depthZ);
   }
 
   public dispose(): void {
+    this.unbindPointerEvents();
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -179,6 +208,95 @@ export class InstrumentScene3D {
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);
     }
+  }
+
+  private setPointerNdc(clientX: number, clientY: number): boolean {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    return true;
+  }
+
+  private pickPianoMidiAtPointer(clientX: number, clientY: number): number | null {
+    if (this.activeInstrument !== 'piano' || !this.pianoHandle) return null;
+    if (!this.setPointerNdc(clientX, clientY)) return null;
+    const hits = this.raycaster.intersectObjects(this.pianoHandle.group.children, false);
+    for (const hit of hits) {
+      const midi = hit.object.userData?.midi;
+      if (typeof midi === 'number') return midi;
+    }
+    return null;
+  }
+
+  private pickWoodwindPadAtPointer(clientX: number, clientY: number): number | null {
+    if (this.activeInstrument === 'piano' || !this.woodwindHandle) return null;
+    if (!this.setPointerNdc(clientX, clientY)) return null;
+    const hits = this.raycaster.intersectObjects(this.woodwindHandle.group.children, false);
+    for (const hit of hits) {
+      const bit = hit.object.userData?.fingerBit;
+      if (typeof bit === 'number') return bit;
+    }
+    return null;
+  }
+
+  private releaseActivePointerKey(): void {
+    if (this.activePointerMidi !== null) {
+      this.callbacks.onKeyPointerUp?.(this.activePointerMidi);
+      this.activePointerMidi = null;
+    }
+  }
+
+  private onPointerDown = (e: PointerEvent): void => {
+    if (e.button !== 0) return;
+    this.isPointerDown = true;
+
+    if (this.activeInstrument === 'piano') {
+      const midi = this.pickPianoMidiAtPointer(e.clientX, e.clientY);
+      if (midi !== null) {
+        this.activePointerMidi = midi;
+        this.callbacks.onKeyPointerDown?.(midi);
+      }
+    } else {
+      const bit = this.pickWoodwindPadAtPointer(e.clientX, e.clientY);
+      if (bit !== null) {
+        this.callbacks.onWoodwindPadClick?.(bit);
+      }
+    }
+  };
+
+  private onPointerMove = (e: PointerEvent): void => {
+    if (!this.isPointerDown || this.activeInstrument !== 'piano') return;
+    const midi = this.pickPianoMidiAtPointer(e.clientX, e.clientY);
+    if (midi !== this.activePointerMidi) {
+      this.releaseActivePointerKey();
+      if (midi !== null) {
+        this.activePointerMidi = midi;
+        this.callbacks.onKeyPointerDown?.(midi);
+      }
+    }
+  };
+
+  private onPointerUp = (): void => {
+    this.isPointerDown = false;
+    this.releaseActivePointerKey();
+  };
+
+  private bindPointerEvents(): void {
+    const dom = this.renderer.domElement;
+    dom.addEventListener('pointerdown', this.onPointerDown);
+    dom.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointerup', this.onPointerUp);
+    dom.addEventListener('pointerleave', this.onPointerUp);
+  }
+
+  private unbindPointerEvents(): void {
+    const dom = this.renderer.domElement;
+    dom.removeEventListener('pointerdown', this.onPointerDown);
+    dom.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    dom.removeEventListener('pointerleave', this.onPointerUp);
   }
 
   private clearInstrumentRoot(): void {
@@ -204,6 +322,7 @@ export class InstrumentScene3D {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.updateCameraFraming();
   }
 
   private animate = (): void => {
@@ -216,7 +335,7 @@ export class InstrumentScene3D {
     this.woodwindHandle?.updateAnimation(dt);
 
     if (this.woodwindHandle) {
-      this.instrumentRoot.rotation.y = Math.sin(now * 0.0007) * 0.14;
+      this.instrumentRoot.rotation.y = Math.sin(now * 0.00055) * 0.1;
     } else {
       this.instrumentRoot.rotation.y = 0;
     }
@@ -225,7 +344,7 @@ export class InstrumentScene3D {
 
     this.fpsFrames++;
     if (now - this.fpsLastReport >= 1000) {
-      this.onFps?.(Math.round((this.fpsFrames * 1000) / (now - this.fpsLastReport)));
+      this.callbacks.onFps?.(Math.round((this.fpsFrames * 1000) / (now - this.fpsLastReport)));
       this.fpsFrames = 0;
       this.fpsLastReport = now;
     }

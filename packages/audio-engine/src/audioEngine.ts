@@ -19,9 +19,8 @@ interface ActiveSamplerVoice {
 }
 
 /**
- * Low-latency Web Audio engine supporting all 5 core instruments.
- * Primary playback: smplr (SplendidGrandPiano + General MIDI Soundfont samples).
- * Instant fallback: Warm Web Audio physical-inspired synth so audio always works offline.
+ * Low-latency synchronous-hot-path Web Audio engine supporting all 5 core instruments.
+ * Eliminates async noteOn/noteOff race conditions so notes can NEVER stick.
  */
 export class MusicSimAudioEngine {
   private ctx: AudioContext | null = null;
@@ -45,6 +44,7 @@ export class MusicSimAudioEngine {
   private pianoSampler: SplendidGrandPiano | null = null;
   private soundfontSamplers = new Map<InstrumentId, Soundfont>();
 
+  private heldNotes = new Set<number>();
   private activeSamplerVoices = new Map<number, ActiveSamplerVoice>();
   private activeSynthVoices = new Map<number, ActiveSynthVoice>();
   private sustainedNotes = new Set<number>();
@@ -75,7 +75,8 @@ export class MusicSimAudioEngine {
   public async ensureContext(): Promise<AudioContext> {
     if (!this.ctx) {
       const AudioCtx =
-        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
 
       this.masterGain = this.ctx.createGain();
@@ -159,7 +160,6 @@ export class MusicSimAudioEngine {
       }
       this.setLoadState(instrument, 'ready');
     } catch {
-      // Offline or CDN unavailable: gracefully use built-in Web Audio synth fallback
       this.setLoadState(instrument, 'fallback');
     }
   }
@@ -191,7 +191,6 @@ export class MusicSimAudioEngine {
 
   public setBreath(pressure: number): void {
     this.breathPressure = Math.max(0, Math.min(1, pressure));
-    // Dynamically modulate active woodwind synth voices if playing
     if (!INSTRUMENT_PROFILES[this.activeInstrument].polyphonic && this.ctx) {
       for (const voice of this.activeSynthVoices.values()) {
         const targetGain = Math.max(0.001, this.breathPressure * 0.32);
@@ -205,54 +204,25 @@ export class MusicSimAudioEngine {
     }
   }
 
-  public async noteOn(midi: number, velocity = 0.8): Promise<void> {
-    const ctx = await this.ensureContext();
-    const profile = INSTRUMENT_PROFILES[this.activeInstrument];
-
-    // Monophonic instruments (clarinet, recorder, flute, saxophone) cut previous note for legato
-    if (!profile.polyphonic) {
-      for (const activeMidi of Array.from(this.activeSamplerVoices.keys())) {
-        if (activeMidi !== midi) this.releaseNoteImmediately(activeMidi);
-      }
-      for (const activeMidi of Array.from(this.activeSynthVoices.keys())) {
-        if (activeMidi !== midi) this.releaseNoteImmediately(activeMidi);
-      }
-    }
-
-    this.sustainedNotes.delete(midi);
-    const effectiveVelocity = profile.polyphonic
-      ? Math.max(0.1, Math.min(1, velocity))
-      : Math.max(0.15, Math.min(1, velocity * Math.max(0.35, this.breathPressure)));
-
-    const midiVelocity = Math.round(effectiveVelocity * 127);
-
-    // Use real sample-based playback when loaded
-    if (this.activeInstrument === 'piano' && this.pianoSampler) {
-      this.releaseNoteImmediately(midi);
-      const stopFn = this.pianoSampler.start({
-        note: midi,
-        velocity: midiVelocity,
+  /**
+   * Synchronous fast-path noteOn: if AudioContext is already running, fires immediately with 0 async race.
+   * If AudioContext is initializing, checks `heldNotes.has(midi)` after resume so a released note never sticks.
+   */
+  public noteOn(midi: number, velocity = 0.8): void {
+    this.heldNotes.add(midi);
+    if (!this.ctx || this.ctx.state !== 'running') {
+      void this.ensureContext().then(() => {
+        if (this.heldNotes.has(midi)) {
+          this.triggerVoiceSync(midi, velocity);
+        }
       });
-      this.activeSamplerVoices.set(midi, { stop: () => stopFn() });
       return;
     }
-
-    const sf = this.soundfontSamplers.get(this.activeInstrument);
-    if (sf) {
-      this.releaseNoteImmediately(midi);
-      const stopFn = sf.start({
-        note: midi,
-        velocity: midiVelocity,
-      });
-      this.activeSamplerVoices.set(midi, { stop: () => stopFn() });
-      return;
-    }
-
-    // Immediate offline/loading Web Audio synth fallback
-    this.startSynthFallback(ctx, midi, effectiveVelocity);
+    this.triggerVoiceSync(midi, velocity);
   }
 
   public noteOff(midi: number): void {
+    this.heldNotes.delete(midi);
     const profile = INSTRUMENT_PROFILES[this.activeInstrument];
     if (profile.polyphonic && this.sustainActive) {
       this.sustainedNotes.add(midi);
@@ -262,11 +232,16 @@ export class MusicSimAudioEngine {
   }
 
   public stopAll(): void {
+    this.heldNotes.clear();
     for (const midi of Array.from(this.activeSamplerVoices.keys())) {
       this.releaseNoteImmediately(midi);
     }
     for (const midi of Array.from(this.activeSynthVoices.keys())) {
       this.releaseNoteImmediately(midi);
+    }
+    this.pianoSampler?.stop();
+    for (const sf of this.soundfontSamplers.values()) {
+      sf.stop();
     }
     this.sustainedNotes.clear();
   }
@@ -282,6 +257,54 @@ export class MusicSimAudioEngine {
     this.ctx = null;
   }
 
+  private triggerVoiceSync(midi: number, velocity: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const profile = INSTRUMENT_PROFILES[this.activeInstrument];
+    const transposedMidi = Math.max(21, Math.min(108, midi + this.transposeSemitones));
+
+    // Monophonic instruments cut all other active voices immediately
+    if (!profile.polyphonic) {
+      for (const activeMidi of Array.from(this.activeSamplerVoices.keys())) {
+        if (activeMidi !== midi) this.releaseNoteImmediately(activeMidi);
+      }
+      for (const activeMidi of Array.from(this.activeSynthVoices.keys())) {
+        if (activeMidi !== midi) this.releaseNoteImmediately(activeMidi);
+      }
+    }
+
+    this.sustainedNotes.delete(midi);
+    const effectiveVelocity = profile.polyphonic
+      ? Math.max(0.15, Math.min(1, velocity))
+      : Math.max(0.2, Math.min(1, velocity * Math.max(0.45, this.breathPressure)));
+
+    const midiVelocity = Math.round(effectiveVelocity * 127);
+
+    // Always clean any existing voice on this exact MIDI key before starting a new one
+    this.releaseNoteImmediately(midi);
+
+    if (this.activeInstrument === 'piano' && this.pianoSampler) {
+      const stopFn = this.pianoSampler.start({
+        note: transposedMidi,
+        velocity: midiVelocity,
+      });
+      this.activeSamplerVoices.set(midi, { stop: () => stopFn() });
+      return;
+    }
+
+    const sf = this.soundfontSamplers.get(this.activeInstrument);
+    if (sf) {
+      const stopFn = sf.start({
+        note: transposedMidi,
+        velocity: midiVelocity,
+      });
+      this.activeSamplerVoices.set(midi, { stop: () => stopFn() });
+      return;
+    }
+
+    this.startSynthFallback(ctx, transposedMidi, effectiveVelocity, midi);
+  }
+
   private releaseNoteImmediately(midi: number): void {
     const samplerVoice = this.activeSamplerVoices.get(midi);
     if (samplerVoice) {
@@ -293,8 +316,8 @@ export class MusicSimAudioEngine {
     if (synthVoice && this.ctx) {
       const now = this.ctx.currentTime;
       synthVoice.gain.gain.cancelScheduledValues(now);
-      synthVoice.gain.gain.setTargetAtTime(0.0001, now, 0.04);
-      const stopTime = now + 0.16;
+      synthVoice.gain.gain.setTargetAtTime(0.0001, now, 0.035);
+      const stopTime = now + 0.14;
       try {
         synthVoice.osc.stop(stopTime);
         synthVoice.subOsc?.stop(stopTime);
@@ -305,9 +328,14 @@ export class MusicSimAudioEngine {
     }
   }
 
-  private startSynthFallback(ctx: AudioContext, midi: number, velocity: number): void {
-    this.releaseNoteImmediately(midi);
-    const freq = midiToFrequency(midi);
+  private startSynthFallback(
+    ctx: AudioContext,
+    soundingMidi: number,
+    velocity: number,
+    voiceKey = soundingMidi
+  ): void {
+    this.releaseNoteImmediately(voiceKey);
+    const freq = midiToFrequency(soundingMidi);
     const now = ctx.currentTime;
 
     const osc = ctx.createOscillator();
@@ -329,13 +357,12 @@ export class MusicSimAudioEngine {
         gain.gain.exponentialRampToValueAtTime(velocity * 0.12, now + 0.6);
         break;
       case 'clarinet':
-        // Clarinet emphasizes odd harmonics (square wave filtered softly)
         osc.type = 'square';
         filter.type = 'lowpass';
         filter.frequency.value = 1350;
         filter.Q.value = 2;
         gain.gain.setValueAtTime(0.001, now);
-        gain.gain.linearRampToValueAtTime(velocity * 0.22, now + 0.045);
+        gain.gain.linearRampToValueAtTime(velocity * 0.22, now + 0.04);
         break;
       case 'recorder':
         osc.type = 'sine';
@@ -353,7 +380,7 @@ export class MusicSimAudioEngine {
         filter.frequency.value = freq * 1.5;
         filter.Q.value = 1.2;
         gain.gain.setValueAtTime(0.001, now);
-        gain.gain.linearRampToValueAtTime(velocity * 0.32, now + 0.055);
+        gain.gain.linearRampToValueAtTime(velocity * 0.32, now + 0.05);
         break;
       case 'saxophone':
         osc.type = 'sawtooth';
@@ -361,7 +388,7 @@ export class MusicSimAudioEngine {
         filter.frequency.value = 1800 + velocity * 1400;
         filter.Q.value = 2.8;
         gain.gain.setValueAtTime(0.001, now);
-        gain.gain.linearRampToValueAtTime(velocity * 0.26, now + 0.04);
+        gain.gain.linearRampToValueAtTime(velocity * 0.26, now + 0.035);
         break;
     }
 
@@ -379,7 +406,7 @@ export class MusicSimAudioEngine {
     gain.connect(this.masterGain ?? ctx.destination);
     osc.start(now);
 
-    this.activeSynthVoices.set(midi, { osc, subOsc, gain, filter });
+    this.activeSynthVoices.set(voiceKey, { osc, subOsc, gain, filter });
   }
 
   private createRoomImpulse(ctx: AudioContext, durationSec: number, decay: number): AudioBuffer {

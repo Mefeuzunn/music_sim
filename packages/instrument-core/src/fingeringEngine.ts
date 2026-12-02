@@ -1,3 +1,4 @@
+import { midiToNoteInfo } from './instruments';
 import type { InstrumentId } from './types';
 
 /**
@@ -23,7 +24,7 @@ export const FINGER_BIT = {
 } as const;
 
 export const FINGER_LABELS_TR = [
-  { bit: FINGER_BIT.THUMB, short: 'B', label: 'Sol Başparmak', keyHint: 'Q' },
+  { bit: FINGER_BIT.THUMB, short: 'Başp', label: 'Sol Başparmak', keyHint: 'Q' },
   { bit: FINGER_BIT.L1, short: 'S1', label: 'Sol İşaret', keyHint: 'A' },
   { bit: FINGER_BIT.L2, short: 'S2', label: 'Sol Orta', keyHint: 'S' },
   { bit: FINGER_BIT.L3, short: 'S3', label: 'Sol Yüzük', keyHint: 'D' },
@@ -32,6 +33,16 @@ export const FINGER_LABELS_TR = [
   { bit: FINGER_BIT.R3, short: 'G3', label: 'Sağ Yüzük', keyHint: 'L' },
   { bit: FINGER_BIT.OCTAVE, short: 'OKT', label: 'Oktav / Register', keyHint: 'Shift' },
 ] as const;
+
+export interface FingeringEntry {
+  mask: number;
+  /** Concert sounding MIDI note */
+  concertMidi: number;
+  /** Written MIDI note (differs from concertMidi on Bb Clarinet & Eb Alto Saxophone) */
+  writtenMidi: number;
+  /** Optional ergonomic note in Turkish */
+  noteHintTr?: string;
+}
 
 const { THUMB, L1, L2, L3, R1, R2, R3, OCTAVE } = FINGER_BIT;
 
@@ -42,139 +53,160 @@ const TOP_THREE = L1 | L2 | L3;
 const TOP_TWO = L1 | L2;
 
 /**
- * Fingering charts for woodwind instruments.
- * Each entry maps an 8-bit finger mask to a concert MIDI note.
+ * Acoustically authentic Boehm / Baroque fingering charts for all 4 woodwinds.
+ * Includes full diatonic + core chromatic forked fingerings + octave/register jumps.
  */
-const WOODWIND_CHARTS: Record<Exclude<InstrumentId, 'piano'>, Map<number, number>> = {
-  // Bb Clarinet (Chalumeau + Clarion register via register key = +19 semitones / twelfth)
-  clarinet: new Map<number, number>([
-    [THUMB | ALL_SIX, 58], // Bb3 (written C4)
-    [THUMB | TOP_FIVE, 60], // C4 (written D4)
-    [THUMB | TOP_FOUR, 62], // D4 (written E4)
-    [THUMB | TOP_THREE, 63], // Eb4 (written F4)
-    [THUMB | TOP_TWO, 65], // F4 (written G4)
-    [THUMB | L1, 67], // G4 (written A4)
-    [THUMB, 68], // Ab4 (written Bb4)
-    [0, 69], // A4 (open G written)
-    // Register key (Clarion register: +19 semitones on clarinet!)
-    [OCTAVE | THUMB | ALL_SIX, 77], // F5
-    [OCTAVE | THUMB | TOP_FIVE, 79], // G5
-    [OCTAVE | THUMB | TOP_FOUR, 81], // A5
-    [OCTAVE | THUMB | TOP_THREE, 82], // Bb5
-    [OCTAVE | THUMB | TOP_TWO, 84], // C6
-    [OCTAVE | THUMB | L1, 86], // D6
-    [OCTAVE | THUMB, 87], // Eb6
-  ]),
+const WOODWIND_ENTRIES: Record<Exclude<InstrumentId, 'piano'>, FingeringEntry[]> = {
+  // Bb Clarinet (Transposes down 2 semitones: Written C4 = Concert Bb3 [58])
+  // Register key jumps a twelfth (+19 semitones!) from Chalumeau to Clarion register
+  clarinet: [
+    // Chalumeau Register
+    { mask: THUMB | ALL_SIX, concertMidi: 53, writtenMidi: 55, noteHintTr: 'Chalumeau Sol3' },
+    { mask: THUMB | TOP_FIVE, concertMidi: 55, writtenMidi: 57, noteHintTr: 'Chalumeau La3' },
+    { mask: THUMB | TOP_FOUR | R3, concertMidi: 56, writtenMidi: 58, noteHintTr: 'Si♭3 (Çatal)' },
+    { mask: THUMB | TOP_FOUR, concertMidi: 57, writtenMidi: 59, noteHintTr: 'Chalumeau Si3' },
+    { mask: THUMB | TOP_THREE, concertMidi: 58, writtenMidi: 60, noteHintTr: 'Orta Do4 (Yazılı)' },
+    { mask: THUMB | TOP_TWO | R1, concertMidi: 59, writtenMidi: 61, noteHintTr: 'Do#4' },
+    { mask: THUMB | TOP_TWO, concertMidi: 60, writtenMidi: 62, noteHintTr: 'Yazılı Re4' },
+    { mask: THUMB | L1 | L3, concertMidi: 61, writtenMidi: 63, noteHintTr: 'Mi♭4' },
+    { mask: THUMB | L1, concertMidi: 62, writtenMidi: 64, noteHintTr: 'Yazılı Mi4' },
+    { mask: THUMB, concertMidi: 63, writtenMidi: 65, noteHintTr: 'Yazılı Fa4' },
+    { mask: L1, concertMidi: 64, writtenMidi: 66, noteHintTr: 'Yazılı Fa#4' },
+    // Clarion Register (+19 semitones via Register Key)
+    { mask: OCTAVE | THUMB | ALL_SIX, concertMidi: 72, writtenMidi: 74, noteHintTr: 'Clarion Re5' },
+    { mask: OCTAVE | THUMB | TOP_FIVE, concertMidi: 74, writtenMidi: 76, noteHintTr: 'Clarion Mi5' },
+    { mask: OCTAVE | THUMB | TOP_FOUR, concertMidi: 75, writtenMidi: 77, noteHintTr: 'Clarion Fa5' },
+    { mask: OCTAVE | THUMB | TOP_FOUR | R3, concertMidi: 76, writtenMidi: 78, noteHintTr: 'Clarion Fa#5' },
+    { mask: OCTAVE | THUMB | TOP_THREE, concertMidi: 77, writtenMidi: 79, noteHintTr: 'Clarion Sol5' },
+    { mask: OCTAVE | THUMB | TOP_TWO, concertMidi: 79, writtenMidi: 81, noteHintTr: 'Clarion La5' },
+    { mask: OCTAVE | THUMB | L1, concertMidi: 81, writtenMidi: 83, noteHintTr: 'Clarion Si5' },
+    { mask: OCTAVE | THUMB, concertMidi: 82, writtenMidi: 84, noteHintTr: 'Clarion Do6' },
+  ],
 
-  // Soprano Recorder (Baroque C major scale + upper octave)
-  recorder: new Map<number, number>([
-    [THUMB | ALL_SIX, 74], // D5
-    [THUMB | TOP_FIVE, 76], // E5
-    [THUMB | TOP_FOUR | R3, 77], // F5 (Baroque forked F)
-    [THUMB | TOP_FOUR, 77], // F5 (German/simplified)
-    [THUMB | TOP_THREE, 79], // G5
-    [THUMB | TOP_TWO, 81], // A5
-    [THUMB | L1, 83], // B5
-    [THUMB | L2, 84], // C6
-    [L2, 86], // D6
-    [OCTAVE | THUMB | ALL_SIX, 86], // D6 (octave helper)
-    [OCTAVE | THUMB | TOP_FIVE, 88], // E6
-    [OCTAVE | THUMB | TOP_FOUR, 89], // F6
-    [OCTAVE | THUMB | TOP_THREE, 91], // G6
-    [OCTAVE | THUMB | TOP_TWO, 93], // A6
-  ]),
+  // Soprano Recorder (C instrument — Baroque Fingering System)
+  recorder: [
+    { mask: THUMB | ALL_SIX, concertMidi: 72, writtenMidi: 72, noteHintTr: 'Alt Do5 (Tüm delikler)' },
+    { mask: THUMB | TOP_FIVE, concertMidi: 74, writtenMidi: 74, noteHintTr: 'Re5' },
+    { mask: THUMB | TOP_FOUR, concertMidi: 76, writtenMidi: 76, noteHintTr: 'Mi5' },
+    { mask: THUMB | TOP_THREE | R1 | R3, concertMidi: 77, writtenMidi: 77, noteHintTr: 'Fa5 (Barok)' },
+    { mask: THUMB | TOP_THREE | R2 | R3, concertMidi: 78, writtenMidi: 78, noteHintTr: 'Fa#5' },
+    { mask: THUMB | TOP_THREE, concertMidi: 79, writtenMidi: 79, noteHintTr: 'Sol5' },
+    { mask: THUMB | TOP_TWO | R1, concertMidi: 80, writtenMidi: 80, noteHintTr: 'Sol#5' },
+    { mask: THUMB | TOP_TWO, concertMidi: 81, writtenMidi: 81, noteHintTr: 'La5' },
+    { mask: THUMB | L1 | L3 | R1, concertMidi: 82, writtenMidi: 82, noteHintTr: 'Si♭5' },
+    { mask: THUMB | L1, concertMidi: 83, writtenMidi: 83, noteHintTr: 'Si5' },
+    { mask: THUMB | L2, concertMidi: 84, writtenMidi: 84, noteHintTr: 'Üst Do6' },
+    { mask: L2, concertMidi: 86, writtenMidi: 86, noteHintTr: 'Üst Re6' },
+    // Upper octave via pinched thumb / octave bit
+    { mask: OCTAVE | THUMB | TOP_FOUR, concertMidi: 88, writtenMidi: 88, noteHintTr: 'Üst Mi6' },
+    { mask: OCTAVE | THUMB | TOP_THREE | R1 | R3, concertMidi: 89, writtenMidi: 89, noteHintTr: 'Üst Fa6' },
+    { mask: OCTAVE | THUMB | TOP_THREE, concertMidi: 91, writtenMidi: 91, noteHintTr: 'Üst Sol6' },
+    { mask: OCTAVE | THUMB | TOP_TWO, concertMidi: 93, writtenMidi: 93, noteHintTr: 'Üst La6' },
+  ],
 
-  // Concert Transverse Flute (Boehm system core scale)
-  flute: new Map<number, number>([
-    [THUMB | ALL_SIX, 62], // D4
-    [THUMB | TOP_FIVE, 64], // E4
-    [THUMB | TOP_FOUR, 65], // F4
-    [THUMB | TOP_THREE, 67], // G4
-    [THUMB | TOP_TWO, 69], // A4
-    [THUMB | L1, 71], // B4
-    [L1, 72], // C5
-    [0, 73], // C#5
-    // Second octave (overblowing / octave key)
-    [OCTAVE | THUMB | ALL_SIX, 74], // D5
-    [OCTAVE | THUMB | TOP_FIVE, 76], // E5
-    [OCTAVE | THUMB | TOP_FOUR, 77], // F5
-    [OCTAVE | THUMB | TOP_THREE, 79], // G5
-    [OCTAVE | THUMB | TOP_TWO, 81], // A5
-    [OCTAVE | THUMB | L1, 83], // B5
-    [OCTAVE | L1, 84], // C6
-  ]),
+  // Concert Transverse Flute (C instrument — Boehm System)
+  flute: [
+    // Low Register (1st Octave)
+    { mask: THUMB | ALL_SIX, concertMidi: 62, writtenMidi: 62, noteHintTr: 'Alt Re4' },
+    { mask: THUMB | TOP_FIVE, concertMidi: 64, writtenMidi: 64, noteHintTr: 'Alt Mi4' },
+    { mask: THUMB | TOP_FOUR, concertMidi: 65, writtenMidi: 65, noteHintTr: 'Alt Fa4' },
+    { mask: THUMB | TOP_THREE | R3, concertMidi: 66, writtenMidi: 66, noteHintTr: 'Fa#4' },
+    { mask: THUMB | TOP_THREE, concertMidi: 67, writtenMidi: 67, noteHintTr: 'Sol4' },
+    { mask: THUMB | TOP_TWO | R1, concertMidi: 68, writtenMidi: 68, noteHintTr: 'Sol#4' },
+    { mask: THUMB | TOP_TWO, concertMidi: 69, writtenMidi: 69, noteHintTr: 'La4' },
+    { mask: THUMB | L1 | R1, concertMidi: 70, writtenMidi: 70, noteHintTr: 'Si♭4' },
+    { mask: THUMB | L1, concertMidi: 71, writtenMidi: 71, noteHintTr: 'Si4' },
+    { mask: L1, concertMidi: 72, writtenMidi: 72, noteHintTr: 'Orta Do5' },
+    // Middle Register (2nd Octave via Overblowing / Octave Key)
+    { mask: OCTAVE | THUMB | ALL_SIX, concertMidi: 74, writtenMidi: 74, noteHintTr: 'Re5' },
+    { mask: OCTAVE | THUMB | TOP_FIVE, concertMidi: 76, writtenMidi: 76, noteHintTr: 'Mi5' },
+    { mask: OCTAVE | THUMB | TOP_FOUR, concertMidi: 77, writtenMidi: 77, noteHintTr: 'Fa5' },
+    { mask: OCTAVE | THUMB | TOP_THREE | R3, concertMidi: 78, writtenMidi: 78, noteHintTr: 'Fa#5' },
+    { mask: OCTAVE | THUMB | TOP_THREE, concertMidi: 79, writtenMidi: 79, noteHintTr: 'Sol5' },
+    { mask: OCTAVE | THUMB | TOP_TWO, concertMidi: 81, writtenMidi: 81, noteHintTr: 'La5' },
+    { mask: OCTAVE | THUMB | L1 | R1, concertMidi: 82, writtenMidi: 82, noteHintTr: 'Si♭5' },
+    { mask: OCTAVE | THUMB | L1, concertMidi: 83, writtenMidi: 83, noteHintTr: 'Si5' },
+    { mask: OCTAVE | L1, concertMidi: 84, writtenMidi: 84, noteHintTr: 'Do6' },
+  ],
 
-  // Alto Saxophone (Eb instrument, concert pitches)
-  saxophone: new Map<number, number>([
-    [ALL_SIX, 53], // Concert F3 (written D4)
-    [TOP_FIVE, 55], // Concert G3 (written E4)
-    [TOP_FOUR, 56], // Concert Ab3 (written F4)
-    [TOP_THREE, 58], // Concert Bb3 (written G4)
-    [TOP_TWO, 60], // Concert C4 (written A4)
-    [L1, 62], // Concert D4 (written B4)
-    [L2, 63], // Concert Eb4 (written C5)
-    [0, 64], // Concert E4 (written C#5)
-    // With Octave key (+12 semitones)
-    [OCTAVE | ALL_SIX, 65], // Concert F4
-    [OCTAVE | TOP_FIVE, 67], // Concert G4
-    [OCTAVE | TOP_FOUR, 68], // Concert Ab4
-    [OCTAVE | TOP_THREE, 70], // Concert Bb4
-    [OCTAVE | TOP_TWO, 72], // Concert C5
-    [OCTAVE | L1, 74], // Concert D5
-    [OCTAVE | L2, 75], // Concert Eb5
-  ]),
+  // Eb Alto Saxophone (Transposes down 9 semitones: Written D4 [62] = Concert F3 [53])
+  saxophone: [
+    // Lower Octave
+    { mask: ALL_SIX, concertMidi: 53, writtenMidi: 62, noteHintTr: 'Yazılı Re4 (Konser Fa3)' },
+    { mask: TOP_FIVE, concertMidi: 55, writtenMidi: 64, noteHintTr: 'Yazılı Mi4 (Konser Sol3)' },
+    { mask: TOP_FOUR, concertMidi: 56, writtenMidi: 65, noteHintTr: 'Yazılı Fa4 (Konser La♭3)' },
+    { mask: TOP_THREE | R2, concertMidi: 57, writtenMidi: 66, noteHintTr: 'Yazılı Fa#4 (Konser La3)' },
+    { mask: TOP_THREE, concertMidi: 58, writtenMidi: 67, noteHintTr: 'Yazılı Sol4 (Konser Si♭3)' },
+    { mask: TOP_TWO, concertMidi: 60, writtenMidi: 69, noteHintTr: 'Yazılı La4 (Konser Do4)' },
+    { mask: L1 | R1, concertMidi: 61, writtenMidi: 70, noteHintTr: 'Yazılı Si♭4 (Konser Re♭4)' },
+    { mask: L1, concertMidi: 62, writtenMidi: 71, noteHintTr: 'Yazılı Si4 (Konser Re4)' },
+    { mask: L2, concertMidi: 63, writtenMidi: 72, noteHintTr: 'Yazılı Do5 (Konser Mi♭4)' },
+    // Upper Octave (+12 semitones via Octave Key)
+    { mask: OCTAVE | ALL_SIX, concertMidi: 65, writtenMidi: 74, noteHintTr: 'Yazılı Re5 (Konser Fa4)' },
+    { mask: OCTAVE | TOP_FIVE, concertMidi: 67, writtenMidi: 76, noteHintTr: 'Yazılı Mi5 (Konser Sol4)' },
+    { mask: OCTAVE | TOP_FOUR, concertMidi: 68, writtenMidi: 77, noteHintTr: 'Yazılı Fa5 (Konser La♭4)' },
+    { mask: OCTAVE | TOP_THREE | R2, concertMidi: 69, writtenMidi: 78, noteHintTr: 'Yazılı Fa#5 (Konser La4)' },
+    { mask: OCTAVE | TOP_THREE, concertMidi: 70, writtenMidi: 79, noteHintTr: 'Yazılı Sol5 (Konser Si♭4)' },
+    { mask: OCTAVE | TOP_TWO, concertMidi: 72, writtenMidi: 81, noteHintTr: 'Yazılı La5 (Konser Do5)' },
+    { mask: OCTAVE | L1 | R1, concertMidi: 73, writtenMidi: 82, noteHintTr: 'Yazılı Si♭5 (Konser Re♭5)' },
+    { mask: OCTAVE | L1, concertMidi: 74, writtenMidi: 83, noteHintTr: 'Yazılı Si5 (Konser Re5)' },
+    { mask: OCTAVE | L2, concertMidi: 75, writtenMidi: 84, noteHintTr: 'Yazılı Do6 (Konser Mi♭5)' },
+  ],
+};
+
+// Build fast exact lookup maps
+const WOODWIND_MAPS: Record<Exclude<InstrumentId, 'piano'>, Map<number, FingeringEntry>> = {
+  clarinet: new Map(WOODWIND_ENTRIES.clarinet.map((e) => [e.mask, e])),
+  recorder: new Map(WOODWIND_ENTRIES.recorder.map((e) => [e.mask, e])),
+  flute: new Map(WOODWIND_ENTRIES.flute.map((e) => [e.mask, e])),
+  saxophone: new Map(WOODWIND_ENTRIES.saxophone.map((e) => [e.mask, e])),
 };
 
 /**
- * Resolves a finger bitmask to a MIDI note for a woodwind instrument.
- * Falls back to closest hamming-distance match within 1 bit if user is mid-transition,
- * or returns null if ambiguous.
+ * Resolves a finger bitmask to full FingeringEntry (both concert & written MIDI).
+ * Returns null for mask=0 (open air) unless explicitly handled so idle hands never play notes.
  */
+export function resolveWoodwindEntry(
+  instrument: Exclude<InstrumentId, 'piano'>,
+  rawMask: number,
+  autoThumbAssist = true
+): FingeringEntry | null {
+  if (rawMask === 0) return null;
+
+  const map = WOODWIND_MAPS[instrument];
+  // Saxophone thumb rests on thumb hook (not a tone hole), so ignore THUMB bit
+  const normalizedMask = instrument === 'saxophone' ? rawMask & ~THUMB : rawMask;
+  if (normalizedMask === 0) return null;
+
+  const exact = map.get(normalizedMask);
+  if (exact) return exact;
+
+  // Beginner-friendly thumb assist: if user covers L1..R3 without back thumb on clarinet/recorder/flute,
+  // check the corresponding thumb-closed entry cleanly
+  if (autoThumbAssist && instrument !== 'saxophone' && (normalizedMask & THUMB) === 0) {
+    const withThumb = map.get(normalizedMask | THUMB);
+    if (withThumb) return withThumb;
+  }
+
+  return null;
+}
+
 export function resolveWoodwindFingering(
   instrument: Exclude<InstrumentId, 'piano'>,
-  mask: number
+  mask: number,
+  autoThumbAssist = true
 ): number | null {
-  const chart = WOODWIND_CHARTS[instrument];
-  const exact = chart.get(mask);
-  if (exact !== undefined) return exact;
-
-  // For saxophone, thumb does not cover a tone hole (it rests on thumb rest), so ignore THUMB bit
-  if (instrument === 'saxophone') {
-    const withoutThumb = mask & ~THUMB;
-    const match = chart.get(withoutThumb);
-    if (match !== undefined) return match;
-  }
-
-  // Fallback: find closest exact match if within 1 finger difference
-  let bestMidi: number | null = null;
-  let bestDist = Infinity;
-  for (const [entryMask, midi] of chart.entries()) {
-    const dist = countBits(entryMask ^ mask);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestMidi = midi;
-    }
-  }
-  return bestDist <= 1 ? bestMidi : null;
+  return resolveWoodwindEntry(instrument, mask, autoThumbAssist)?.concertMidi ?? null;
 }
 
 export function getWoodwindFingeringChart(
   instrument: Exclude<InstrumentId, 'piano'>
-): Array<{ mask: number; midi: number }> {
-  return Array.from(WOODWIND_CHARTS[instrument].entries()).map(([mask, midi]) => ({
-    mask,
-    midi,
+): Array<FingeringEntry & { concertLabelTr: string; writtenLabelTr: string }> {
+  return WOODWIND_ENTRIES[instrument].map((entry) => ({
+    ...entry,
+    concertLabelTr: midiToNoteInfo(entry.concertMidi).nameTr,
+    writtenLabelTr: midiToNoteInfo(entry.writtenMidi).nameTr,
   }));
-}
-
-function countBits(n: number): number {
-  let count = 0;
-  let v = n;
-  while (v > 0) {
-    v &= v - 1;
-    count++;
-  }
-  return count;
 }
 
 /**
@@ -186,7 +218,7 @@ export class FingeringDebouncer {
   private stableMask = 0;
   private readonly windowMs: number;
 
-  constructor(windowMs = 18) {
+  constructor(windowMs = 20) {
     this.windowMs = windowMs;
   }
 
