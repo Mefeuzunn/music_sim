@@ -1,0 +1,20 @@
+{
+  "name": "music-sim",
+  "version": "0.1.0",
+  "private": true,
+  "description": "3D Sanal Enstrüman, Kamera El Takibi ve Müzik Eğitim Platformu",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@music-sim/web",
+    "build": "npm run build --workspaces --if-present",
+    "test": "vitest run",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}
